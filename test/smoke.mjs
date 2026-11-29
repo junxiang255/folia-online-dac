@@ -168,6 +168,7 @@ globalThis.Event = class Event {
         this.type = type;
     }
 };
+const docHandlers = new Map();
 globalThis.document = {
     body: {
         contains: () => true,
@@ -177,6 +178,15 @@ globalThis.document = {
         if (selector === 'audio[data-playback-deck]') return deckList.slice();
         if (selector === 'div') return [signalTitle];
         return [];
+    },
+    addEventListener(type, cb) {
+        if (!docHandlers.has(type)) docHandlers.set(type, []);
+        docHandlers.get(type).push(cb);
+    },
+    removeEventListener(type, cb) {
+        const list = docHandlers.get(type) || [];
+        const i = list.indexOf(cb);
+        if (i >= 0) list.splice(i, 1);
     },
     createElement: () => makeEl(),
 };
@@ -430,6 +440,24 @@ assert.ok(
     calls.filter(c => c[0] === 'hifi.play').length > playsBeforeDeck,
     'el.play() 必须触发 hifi.play()（按钮不生效时靠这条顶住）',
 );
+
+/* 2h. 点播放键（没有 aria-label 的方块按钮），宿主毫无反应 → 走 seek 路径把播放拉起来 */
+playback.state = 'paused';
+for (const deck of deckList) deck.paused = true; // 上一用例把元素播起来了，这里回到暂停态
+const fakeButton = { clientWidth: 56, clientHeight: 56, querySelector: () => ({}) };
+const fakeTarget = {
+    tagName: 'BUTTON',
+    className: 'col-start-2 row-start-2 flex',
+    closest: selector => (selector === 'button, [role="button"]' ? fakeButton : null),
+};
+const beforeSeek = calls.filter(c => c[0] === 'playback.seek').length;
+for (const handler of docHandlers.get('click') || []) handler({ target: fakeTarget });
+await wait(800);
+assert.ok(
+    calls.filter(c => c[0] === 'playback.seek').length > beforeSeek,
+    '播放键无效时应通过 seek 拉起播放（现场验证过的路径）',
+);
+playback.state = 'playing';
 
 /* 3. mpv 时钟偏了 2 秒 → 把宿主进度拉过去 */
 const active = loadCalls().pop();

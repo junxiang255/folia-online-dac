@@ -20,7 +20,7 @@
  *     直通能保证的是：解码后的 PCM 不再经过 Web Audio 的增益、重采样与系统混音器。
  */
 
-const MOD_VERSION = '0.1.16';
+const MOD_VERSION = '0.1.17';
 
 /** Folia 本地/局域网源：不归本模组管，交给 Folia 自己的播放引擎设置。 */
 const OWN_ENGINE_SOURCES = new Set(['local', 'navidrome']);
@@ -1365,54 +1365,82 @@ export default function activate(folium) {
     }
 
     /**
-     * 播放按钮的旁路。
-     * 你这边的现象是「点播放键没反应，点进度条就有」——进度条走 seek，seek 顺带把播放拉起来了；
-     * 而按钮这条路上宿主没有真的让播放器动（状态也没翻成 playing）。
-     * 所以点了「播放」之后 250ms 复核一次：如果宿主和播放器元素都还停着，就自己驱动。
+     * 播放意图的两条判据：
+     *   ① 有 aria-label 且写着「播放」——最准；
+     *   ② 没有 label 也没关系：点完之后宿主与播放器都毫无反应，而且点中的是个大方块按钮（内含图标），
+     *      那就当作「按了播放键」。
+     * 之所以要 ②，是因为现场的时间线显示：点播放键 6 次，宿主既没改状态、也没调用任何 play()，
+     * 那一下被它自己的 handler 吞掉了（多半是当前 route 下的引擎适配器为空）。
      */
     const PLAY_LABEL = /播放|play/i;
     const PAUSE_LABEL = /暂停|pause/i;
+
+    const looksLikeTransportButton = button => {
+        try {
+            if (!button) return false;
+            const w = Number(button.clientWidth) || 0;
+            const h = Number(button.clientHeight) || 0;
+            if (w < 28 || h < 28) return false;
+            if (w > 140 || h > 140) return false; // 太大就不是单个播放键了
+            return Boolean(button.querySelector && button.querySelector('svg'));
+        } catch {
+            return false;
+        }
+    };
+
+    /**
+     * 用 seek 把播放拉起来。
+     * 这是现场验证过唯一有效的路径：点进度条（=seek）能让声音出来，点播放键不能。
+     * 位置只挪 0.05 秒，听不出来，但足以让宿主走一遍它自己的 seek → 恢复播放流程。
+     */
+    const kickstartViaSeek = at => {
+        noteEvent('宿主没响应，用 seek 路径拉起');
+        try {
+            folium.playback.seek(Math.max(0, Number(at) || 0) + 0.05);
+        } catch (error) {
+            warn('seek 拉起失败', error);
+        }
+        setTimeout(() => {
+            if (state.phase !== 'attached') return;
+            const el = deckEls()[0];
+            if (el && el.paused !== false) {
+                try {
+                    const result = el.play();
+                    if (result && typeof result.catch === 'function') result.catch(() => {});
+                } catch {
+                    /* ignore */
+                }
+            }
+            void ensurePlaying();
+        }, 300);
+    };
+
     const onDocumentClickForPlay = event => {
         const target = event && event.target;
         if (!target || typeof target.closest !== 'function') return;
         const labelled = target.closest('[aria-label]');
         const label = labelled ? String(labelled.getAttribute('aria-label') || '') : '';
-        // 记一次点击摘要：宿主按钮到底有没有 aria-label，这条一看便知。
+        const button = target.closest('button, [role="button"]');
         const cls = typeof target.className === 'string' ? target.className.slice(0, 28) : '';
         noteEvent(`点击 <${target.tagName || '?'}> label=${label || '无'}${cls ? ` class=${cls}` : ''}`);
-        if (!labelled) return;
-        if (!label || !PLAY_LABEL.test(label) || PAUSE_LABEL.test(label)) return;
+
+        const byLabel = Boolean(label) && PLAY_LABEL.test(label) && !PAUSE_LABEL.test(label);
         setTimeout(() => {
             if (state.phase !== 'attached') return;
-            let hostPlaying = false;
+            const hifi = hifiNs();
+            if (!hifi) return;
+            let host = {};
             try {
-                hostPlaying = folium.playback.getState().state === 'playing';
+                host = folium.playback.getState() || {};
             } catch {
-                hostPlaying = false;
+                host = {};
             }
-            if (hostPlaying || deckEls().some(el => el.paused !== true)) return; // 宿主自己响应了
-            log('播放按钮没让播放器动起来，主动驱动一次');
-            try {
-                folium.playback.play();
-            } catch (error) {
-                warn('宿主 play 调用失败', error);
-            }
-            setTimeout(() => {
-                if (state.phase !== 'attached') return;
-                const el = deckEls()[0];
-                if (el && el.paused !== false) {
-                    try {
-                        const result = el.play();
-                        if (result && typeof result.catch === 'function') {
-                            result.catch(error => warn('直接 play 播放器元素失败', error));
-                        }
-                    } catch (error) {
-                        warn('直接 play 播放器元素抛错', error);
-                    }
-                }
-                void ensurePlaying();
-            }, 350);
-        }, 250);
+            if (host.state === 'playing' || deckEls().some(el => el.paused !== true)) return; // 宿主自己响应了
+            if (state.mpv.paused !== true) return; // mpv 已经在走
+            if (!byLabel && !looksLikeTransportButton(button)) return; // 不像播放键，别乱动
+            log('播放键没让播放器动起来，改用 seek 路径拉起');
+            kickstartViaSeek(host.position);
+        }, 350);
     };
     if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
         document.addEventListener('click', onDocumentClickForPlay, true);

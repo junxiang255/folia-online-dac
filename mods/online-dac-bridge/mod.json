@@ -2,7 +2,7 @@
   "folium": 1,
   "id": "online-dac-bridge",
   "name": "在线歌曲DAC独占",
-  "version": "0.1.16",
+  "version": "0.1.17",
   "author": "junxiang255",
   "description": "让在线歌曲也走 Folia 的 HiFi 引擎：把流媒体直链交给 mpv 以 WASAPI 独占送到 DAC，Web 引擎退居时钟与歌词。本地与 Navidrome 仍按 Folia 原设置播放。",
   "main": "main.cjs",
