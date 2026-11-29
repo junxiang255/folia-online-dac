@@ -20,7 +20,7 @@
  *     直通能保证的是：解码后的 PCM 不再经过 Web Audio 的增益、重采样与系统混音器。
  */
 
-const MOD_VERSION = '0.1.9';
+const MOD_VERSION = '0.1.10';
 
 /** Folia 本地/局域网源：不归本模组管，交给 Folia 自己的播放引擎设置。 */
 const OWN_ENGINE_SOURCES = new Set(['local', 'navidrome']);
@@ -382,6 +382,9 @@ export default function activate(folium) {
         mismatchLogged: false,
         /** 最近一次 getSnapshot 读到的 mpv 时长 */
         mpvDurationSec: null,
+        /** 上一条真正交给 mpv 的地址与曲目：换歌时排除它，避免自动切歌瞬间拿旧地址 */
+        prevAttachedUrl: null,
+        prevSongKey: null,
         lastConfig: null,
     };
 
@@ -611,7 +614,7 @@ export default function activate(folium) {
      *   3. 位置贴近宿主进度加分。
      * 全部被排除就返回 null，让轮询继续等 —— 宁可多等 120ms，也不硬塞一个旧 deck。
      */
-    const pickDeck = (relaxed = false) => {
+    const pickDeck = (relaxed = false, excludeUrl = null) => {
         let host = {};
         try {
             host = folium.playback.getState() || {};
@@ -622,6 +625,9 @@ export default function activate(folium) {
         const hostDur = Number(host.duration) || 0;
         const scored = [];
         const seen = [];
+        const reject = why => {
+            state.rejects = [...(state.rejects || []).slice(-3), why];
+        };
         for (const el of deckEls()) {
             const raw = el.currentSrc || el.src || el.getAttribute('src') || '';
             if (!isHttpUrl(raw)) continue;
@@ -630,8 +636,18 @@ export default function activate(folium) {
             const time = Number(el.currentTime) || 0;
             const dur = Number(el.duration) || 0;
             seen.push(`${paused ? 'paused' : 'playing'}@${time.toFixed(1)}s/${dur > 0 ? `${dur.toFixed(0)}s` : '?'}`);
+            // 刚交给 mpv 的那条地址：自动切歌时它往往还挂在 deck 上，别拿它当新歌。
+            if (excludeUrl && raw === excludeUrl) {
+                reject('这条地址刚交给过 mpv');
+                continue;
+            }
+            // 停在曲尾的 deck 几乎一定是退下来的上一首：它的 currentTime 会让我们从"末尾"起播，一秒就 EOF。
+            if (!relaxed && dur > 5 && time > dur - 3) {
+                reject(`deck 停在曲尾 ${time.toFixed(0)}s/${dur.toFixed(0)}s`);
+                continue;
+            }
             if (!relaxed && hostDur > 5 && dur > 5 && Math.abs(dur - hostDur) > 2) {
-                state.rejects = [...(state.rejects || []).slice(-3), `duration ${dur.toFixed(0)}s ≠ host ${hostDur.toFixed(0)}s`];
+                reject(`duration ${dur.toFixed(0)}s ≠ host ${hostDur.toFixed(0)}s`);
                 continue;
             }
             const score = (paused ? 0 : 1000) + (ready >= 2 ? 200 : 0) - Math.abs(time - hostPos) * 10;
@@ -652,6 +668,10 @@ export default function activate(folium) {
         const pick = pickDeck(false);
         return pick ? pick.url : null;
     };
+
+    /** 换了歌就把上一条交给 mpv 的地址排除掉（同一首重播时除外）。 */
+    const excludeForCurrentSong = () =>
+        state.prevAttachedUrl && state.prevSongKey && state.prevSongKey !== state.songKey ? state.prevAttachedUrl : null;
 
     let urlTimer = null;
     let urlDeadline = 0;
@@ -674,7 +694,7 @@ export default function activate(folium) {
             }
             // 等新 deck 真正就绪再抓：切歌瞬间唯一可见的往往是退下来的那一首。
             const waited = nowMs() - (state.attachStartedAt || 0);
-            const pick = pickDeck(waited > 3000);
+            const pick = pickDeck(waited > 3000, excludeForCurrentSong());
             if (pick) {
                 stopUrlWatch();
                 void attach(songKey, pick.url, pick.time);
@@ -834,9 +854,14 @@ export default function activate(folium) {
         // 宿主的 position 在切歌瞬间可能还是上一首的（会让我们从新歌中段起播）；
         // deck 自己报的位置才是 Web 引擎真实的播放点。
         const deckPos = Number(startAt);
-        let startSec = Number.isFinite(deckPos) && deckPos >= 0 ? deckPos : Math.max(0, Number(playback.position) || 0);
+        const hostPos = Math.max(0, Number(playback.position) || 0);
+        let startSec = Number.isFinite(deckPos) && deckPos >= 0 ? deckPos : hostPos;
         const knownDur = Number(state.mpv.durationSec) || 0;
         if (knownDur > 5 && startSec > knownDur - 1) startSec = 0;
+        // 自动切歌时宿主和 deck 都可能还停在上一首的中后段：这种位置不可信，从 0 起播。
+        // 否则 mpv 一上来就在曲尾，几十毫秒后 EOF —— 表现就是「切歌后没声音，得手动点一下」。
+        if (startSec > 8 && hostPos < 3) startSec = 0;
+        if (startSec > 8 && Math.abs(startSec - hostPos) > 8) startSec = 0;
         const paused = playback.state !== 'playing';
         const trackKey = newTrackKey(songKey);
 
@@ -908,6 +933,8 @@ export default function activate(folium) {
         state.trackKey = trackKey;
         state.loadCount += 1;
         state.attachStartedAt = Date.now();
+        state.prevAttachedUrl = rawUrl;
+        state.prevSongKey = songKey;
         scheduleSignalScan();
         log('已接管在线直链', { host, trackKey, startSec, paused, detail: result.detail ?? null });
 
@@ -918,6 +945,25 @@ export default function activate(folium) {
                 warn('play 调用失败', error);
             }
         }
+
+        // attach 时宿主可能正处在「切歌的一瞬」（state 还是 paused），于是我们按暂停载入；
+        // 之后宿主自己转为 playing 却不会再发事件，mpv 就一直停着 —— 这就是「切歌后无声、手动点一下才响」。
+        // 这里补一次核对：宿主在播而 mpv 暂停，就再 play 一次。
+        setTimeout(async () => {
+            if (attempt !== liveAttempt || state.phase !== 'attached') return;
+            try {
+                const host = folium.playback.getState();
+                if (host.state !== 'playing') return;
+                const snap = await hifi.getSnapshot();
+                if (!snap || snap.trackKey !== trackKey) return;
+                if (snap.paused === true) {
+                    log('mpv 还停在暂停，补一次 play');
+                    await hifi.play();
+                }
+            } catch (error) {
+                warn('播放状态核对失败', error);
+            }
+        }, 1200);
 
         // 抓没抓错 deck：远程流起播后 mpv 才报得出时长，拿它和宿主比一次。
         // 对不上就把这次接管作废、改挑另一个 deck —— 别让界面和声音各放一首。
@@ -949,6 +995,33 @@ export default function activate(folium) {
                 warn('时长校验失败', error);
             }
         }, 1400);
+    };
+
+    /**
+     * mpv 已经到末尾、宿主却还在播：把当前这首重新载入一次。
+     * 自动切歌最容易走到这里——上一首的会话正好在 EOF，新歌的 load 被它挡了一下。
+     */
+    let reviving = false;
+    const reviveCurrent = async reason => {
+        if (reviving || state.phase !== 'attached') return;
+        const url = state.url;
+        const key = state.songKey;
+        if (!url || !key) return;
+        reviving = true;
+        warn(`mpv 提前到末尾（${reason}），重新载入当前曲目`);
+        try {
+            liveAttempt = 0;
+            state.trackKey = null;
+            state.phase = 'arming';
+            state.retryCount = 0;
+            await attach(key, url, 0);
+        } catch (error) {
+            warn('重新载入失败', error);
+        } finally {
+            setTimeout(() => {
+                reviving = false;
+            }, 1500);
+        }
     };
 
     /* ───────────────────── 时钟与状态同步 ───────────────────── */
@@ -1115,6 +1188,16 @@ export default function activate(folium) {
             if (next.errorCode && next.errorCode !== 'NONE' && next.trackKey && next.trackKey === state.trackKey) {
                 // 只认当前这次接管自己的错；上一个失败项残留的 errorCode 不算。
                 setFailed(next.errorCode, `HiFi 会话报错：${next.errorCode}`);
+            }
+            // 会话到末尾、宿主还在播：说明这次自动切歌被上一首的 EOF 卡住了，重新载入当前曲目。
+            if (next.status === 'ended' && state.phase === 'attached' && next.trackKey && next.trackKey === state.trackKey) {
+                let hostPlaying = false;
+                try {
+                    hostPlaying = folium.playback.getState().state === 'playing';
+                } catch {
+                    hostPlaying = false;
+                }
+                if (hostPlaying) void reviveCurrent('会话已到末尾');
             }
         }));
 

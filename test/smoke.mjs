@@ -338,6 +338,27 @@ assert.equal(picked[1].source.url.includes('new-song-8888888'), true, '应挑时
 assert.equal(picked[1].source.url.includes('old-song'), false);
 assert.equal(Math.abs(picked[1].startSec - 0.9) < 0.01, true, '起播位置应取 deck 自己的 currentTime');
 
+/* 2d. 自动切歌：旧 deck 停在曲尾（t≈dur），宿主还报着旧时长 → 不能选它，起播位置也不能是曲尾 */
+playback.position = 250;
+playback.duration = 252;
+setDecks([{ url: 'https://music.163.com/finished-1111.flac', paused: false, t: 251.4, dur: 252 }]);
+const beforeAuto = loadCalls().length;
+emitSong({ id: '1111', title: '刚放完', artist: 'a', album: null, source: 'netease', ref: 'r9' });
+await wait(320);
+assert.equal(loadCalls().length, beforeAuto, '停在曲尾的 deck 不该被当成新歌载入（旧版会从曲尾起播，一秒就 EOF）');
+
+setDecks([
+    { url: 'https://music.163.com/finished-1111.flac', paused: false, t: 251.8, dur: 252 },
+    { url: 'https://music.163.com/next-2222.flac', paused: false, t: 0.3, dur: 198 },
+]);
+playback.position = 0.3;
+playback.duration = 198;
+await wait(320);
+const auto = loadCalls().slice(beforeAuto).pop();
+assert.ok(auto, '新 deck 出现后应自动载入');
+assert.equal(auto[1].source.url.includes('next-2222'), true, '应选新曲对应的 deck');
+assert.ok(auto[1].startSec < 2, `起播位置应接近 0，实际 ${auto[1].startSec}`);
+
 /* 3. mpv 时钟偏了 2 秒 → 把宿主进度拉过去 */
 const active = loadCalls().pop();
 handlers.get('hifi.clock')({ trackKey: active[1].trackKey, positionSec: 40, paused: false });
