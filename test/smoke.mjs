@@ -64,9 +64,13 @@ const setDecks = list => {
     deckList = list.map(d => makeDeck(d.url, d));
 };
 
+let lastTrackKey = null;
+let snapshotOverride = null;
+
 const hifi = {
     async load(request) {
         calls.push(['hifi.load', request]);
+        lastTrackKey = request.trackKey;
         if (loadHandler) return loadHandler(request);
         return { ok: true };
     },
@@ -86,7 +90,17 @@ const hifi = {
         calls.push(['hifi.seek', seconds]);
     },
     async getSnapshot() {
-        return { volume: 88, trackKey: null, audioDevice: 'auto', exclusive: false, durationSec: snapshotDuration };
+        if (snapshotOverride) return snapshotOverride();
+        return {
+            volume: 88,
+            trackKey: lastTrackKey,
+            processRunning: true,
+            status: 'playing',
+            paused: false,
+            audioDevice: 'auto',
+            exclusive: false,
+            durationSec: snapshotDuration,
+        };
     },
     async getRuntimeStatus() {
         return { available: true, version: '0.42.0', path: 'C:/mpv/mpv.exe' };
@@ -353,11 +367,52 @@ setDecks([
 ]);
 playback.position = 0.3;
 playback.duration = 198;
+snapshotDuration = 198;
 await wait(320);
 const auto = loadCalls().slice(beforeAuto).pop();
 assert.ok(auto, '新 deck 出现后应自动载入');
 assert.equal(auto[1].source.url.includes('next-2222'), true, '应选新曲对应的 deck');
 assert.ok(auto[1].startSec < 2, `起播位置应接近 0，实际 ${auto[1].startSec}`);
+
+/* 2e. 暂停 → 播放：会话还在就只补 play；会话被宿主收掉则自动重新载入 */
+handlers.get('event.playback.stateChanged')({ state: 'paused' });
+await wait(40);
+assert.equal(calls.some(c => c[0] === 'hifi.pause'), true, '暂停应镜像到 mpv');
+
+playback.state = 'playing';
+const beforeResume = loadCalls().length;
+snapshotOverride = () => ({
+    volume: 88,
+    trackKey: lastTrackKey,
+    processRunning: true,
+    status: 'paused',
+    paused: true,
+    audioDevice: 'auto',
+    exclusive: false,
+    durationSec: snapshotDuration,
+});
+const playsBefore = calls.filter(c => c[0] === 'hifi.play').length;
+handlers.get('event.playback.stateChanged')({ state: 'playing' });
+await wait(1150);
+assert.equal(loadCalls().length, beforeResume, '会话还在时不该重新载入');
+assert.ok(calls.filter(c => c[0] === 'hifi.play').length > playsBefore, '应补一次 play 让它真的出声');
+
+/* 2f. 暂停期间 HiFi 会话被宿主收掉（mpv 已退）→ 恢复播放时自动重新载入 */
+snapshotOverride = () => ({
+    volume: 88,
+    trackKey: null,
+    processRunning: false,
+    status: 'idle',
+    paused: true,
+    audioDevice: 'auto',
+    exclusive: false,
+    durationSec: null,
+});
+const beforeHeal = loadCalls().length;
+handlers.get('event.playback.stateChanged')({ state: 'playing' });
+await wait(1250);
+assert.ok(loadCalls().length > beforeHeal, '会话没了时应按当前进度自动重新载入（旧版这里就再也不响）');
+snapshotOverride = null;
 
 /* 3. mpv 时钟偏了 2 秒 → 把宿主进度拉过去 */
 const active = loadCalls().pop();
