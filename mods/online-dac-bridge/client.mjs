@@ -20,7 +20,7 @@
  *     直通能保证的是：解码后的 PCM 不再经过 Web Audio 的增益、重采样与系统混音器。
  */
 
-const MOD_VERSION = '0.1.15';
+const MOD_VERSION = '0.1.16';
 
 /** Folia 本地/局域网源：不归本模组管，交给 Folia 自己的播放引擎设置。 */
 const OWN_ENGINE_SOURCES = new Set(['local', 'navidrome']);
@@ -386,9 +386,64 @@ export default function activate(folium) {
         prevAttachedUrl: null,
         prevSongKey: null,
         lastConfig: null,
+        /** 最近发生的事，给面板/诊断看：宿主到底有没有响应那一下点击 */
+        timeline: [],
+    };
+
+    /** 往时间线里记一条（最多留 20 条），面板显示最后几条。 */
+    const noteEvent = text => {
+        try {
+            const stamp = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+            state.timeline.push(`${stamp} ${text}`);
+            if (state.timeline.length > 20) state.timeline.shift();
+        } catch {
+            /* ignore */
+        }
     };
 
     /* ──────────────── Web 引擎让位（三个档位） ──────────────── */
+
+    /**
+     * 原型级 play 钩子。
+     * 实例包装（el.play = …）挡不住 `HTMLMediaElement.prototype.play.call(el)` 这种写法，
+     * 有些组件库就这么调。这里连原型一起接，只对带 data-playback-deck 的元素生效。
+     */
+    const originalPrototypePlay = { value: null };
+    const patchMediaPrototype = () => {
+        if (typeof HTMLMediaElement === 'undefined' || !HTMLMediaElement.prototype) return;
+        const original = HTMLMediaElement.prototype.play;
+        if (typeof original !== 'function') return;
+        originalPrototypePlay.value = original;
+        try {
+            HTMLMediaElement.prototype.play = function patchedPrototypePlay(...args) {
+                const result = original.apply(this, args);
+                try {
+                    if (this && typeof this.hasAttribute === 'function' && this.hasAttribute('data-playback-deck')) {
+                        noteEvent('原型 play() 被调用');
+                        const follow = () => {
+                            void ensurePlaying();
+                        };
+                        if (result && typeof result.then === 'function') result.then(follow, follow);
+                        else follow();
+                    }
+                } catch {
+                    /* ignore */
+                }
+                return result;
+            };
+        } catch (error) {
+            warn('无法接管 HTMLMediaElement.prototype.play', error);
+        }
+    };
+    const unpatchMediaPrototype = () => {
+        if (!originalPrototypePlay.value) return;
+        try {
+            HTMLMediaElement.prototype.play = originalPrototypePlay.value;
+        } catch {
+            /* ignore */
+        }
+        originalPrototypePlay.value = null;
+    };
 
     /**
      * 记录所有 AudioContext 实例。Folia 的 Web 引擎用自己的 AudioContext 播音频，
@@ -475,6 +530,7 @@ export default function activate(folium) {
             back.origPlay = el.play;
             back.origPause = el.pause;
             el.play = function patchedDeckPlay(...args) {
+                noteEvent('实例 play() 被调用');
                 let result;
                 try {
                     result = back.origPlay.apply(this, args);
@@ -1218,14 +1274,20 @@ export default function activate(folium) {
 
         const trackKey = state.trackKey;
         const startedAttempt = liveAttempt;
+        noteEvent(`ensurePlaying d${depth}`);
         const p1 = await readSessionPos(hifi, trackKey);
         await sleep(700);
         const p2 = await readSessionPos(hifi, trackKey);
+        noteEvent(`位置 ${p1 === null ? '—' : p1.toFixed(1)} → ${p2 === null ? '—' : p2.toFixed(1)}`);
         // 期间又有更新的一次接管（切歌/重建）：这次判定作废，别去动它的会话。
         if (liveAttempt !== startedAttempt) return;
-        if (p1 !== null && p2 !== null && p2 - p1 > 0.1) return; // 位置在推进，确实响了
+        if (p1 !== null && p2 !== null && p2 - p1 > 0.1) {
+            noteEvent('位置在推进，恢复完成');
+            return; // 位置在推进，确实响了
+        }
 
         warn('恢复播放后位置没有推进，重建会话', { p1, p2, depth });
+        noteEvent('位置没动，重建会话');
         if (depth < 1) {
             await rebuildSession(songKey, url, at);
             await sleep(1200);
@@ -1244,6 +1306,7 @@ export default function activate(folium) {
     let sessionSuspendedByPause = false;
 
     on(folium.events.on('playback.stateChanged', ({ state: playState }) => {
+        noteEvent(`宿主状态 ${playState}`);
         const hifi = hifiNs();
         if (!hifi) return;
         if (playState === 'playing') {
@@ -1289,6 +1352,7 @@ export default function activate(folium) {
         const el = event && event.target;
         if (!el || typeof el.hasAttribute !== 'function' || el.tagName !== 'AUDIO') return;
         if (!el.hasAttribute('data-playback-deck')) return;
+        noteEvent('deck 播放事件');
         if (pauseTimer !== null) {
             clearTimeout(pauseTimer);
             pauseTimer = null;
@@ -1312,8 +1376,11 @@ export default function activate(folium) {
         const target = event && event.target;
         if (!target || typeof target.closest !== 'function') return;
         const labelled = target.closest('[aria-label]');
+        const label = labelled ? String(labelled.getAttribute('aria-label') || '') : '';
+        // 记一次点击摘要：宿主按钮到底有没有 aria-label，这条一看便知。
+        const cls = typeof target.className === 'string' ? target.className.slice(0, 28) : '';
+        noteEvent(`点击 <${target.tagName || '?'}> label=${label || '无'}${cls ? ` class=${cls}` : ''}`);
         if (!labelled) return;
-        const label = String(labelled.getAttribute('aria-label') || '');
         if (!label || !PLAY_LABEL.test(label) || PAUSE_LABEL.test(label)) return;
         setTimeout(() => {
             if (state.phase !== 'attached') return;
@@ -1736,6 +1803,16 @@ export default function activate(folium) {
                     row('Web 让位', `${state.yield.mode || '—'}${state.yield.engaged ? ' 已挂起' : ''} · AC ${state.yield.suspended}/${state.yield.audioContexts}`),
                     row('时钟偏差', `${state.lastDriftMs} ms`),
                 );
+                const timeline = document.createElement('div');
+                timeline.style.cssText =
+                    'margin-top:8px;padding-top:8px;border-top:1px solid rgba(255,255,255,.10);font-size:11px;line-height:1.55;opacity:.7;white-space:pre-wrap;word-break:break-all;';
+                timeline.textContent = state.timeline.length
+                    ? state.timeline
+                          .slice(-6)
+                          .map(line => `· ${line}`)
+                          .join('\n')
+                    : '· 暂无事件';
+                body.append(timeline);
             };
             paint();
             const timer = setInterval(paint, 700);
@@ -1805,6 +1882,7 @@ export default function activate(folium) {
                 `时钟偏差：${state.lastDriftMs}ms`,
                 `deck 候选：${state.decks.length ? state.decks.join(' · ') : '—'}（选中 ${state.deckPick ? state.deckPick.slice(0, 72) : '—'}）`,
                 `被排除：${state.rejects && state.rejects.length ? state.rejects.join(' · ') : '无'}`,
+                `最近事件：\n${state.timeline.length ? state.timeline.join('\n') : '无'}`,
                 `时长比对：mpv ${state.mpv.durationSec ?? state.mpvDurationSec ?? '—'}s / 宿主 ${folium.playback.getState().duration ?? '—'}s`,
                 `本次载入次数：${state.loadCount}`,
                 `设备表：${devices}`,
@@ -1877,6 +1955,7 @@ export default function activate(folium) {
     /* ───────────────────── 启动 ───────────────────── */
 
     patchAudioContext();
+    patchMediaPrototype();
     hifiBind();
     startSignalWatcher();
     startWatchdog();
@@ -1926,6 +2005,7 @@ export default function activate(folium) {
             document.removeEventListener('play', onDeckPlay, true);
             document.removeEventListener('click', onDocumentClickForPlay, true);
         }
+        unpatchMediaPrototype();
         unpatchAudioContext();
         try {
             panelTab.unregister();

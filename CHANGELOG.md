@@ -1,5 +1,18 @@
 # 更新记录
 
+## 0.1.16
+
+**把「点播放键到底有没有到达宿主」变成可见的，并多接一层原型钩子。**
+
+0.1.15 钩了实例上的 `el.play()` 仍无反应，说明宿主可能压根没调它。这版：
+
+- 新增**事件时间线**（面板底部 6 条，诊断里全部 20 条）：记录点击目标（`<tag> label=… class=…`）、
+  宿主 `stateChanged`、deck 播放事件、实例/原型 `play()` 调用、`ensurePlaying` 的位置采样与结论。
+  看一眼就知道断在哪一段。
+- 新增**原型级钩子** `HTMLMediaElement.prototype.play`：组件库若用
+  `HTMLMediaElement.prototype.play.call(el)` 会绕过实例包装，这一层能接住（只对 `data-playback-deck` 生效）。
+- 卸载时还原原型方法。
+
 ## 0.1.15
 
 **抓住「播放键」的真实信号：`el.play()` 调用本身。**
