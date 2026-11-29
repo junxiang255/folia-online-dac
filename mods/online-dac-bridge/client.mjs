@@ -20,7 +20,7 @@
  *     直通能保证的是：解码后的 PCM 不再经过 Web Audio 的增益、重采样与系统混音器。
  */
 
-const MOD_VERSION = '0.1.18';
+const MOD_VERSION = '0.1.19';
 
 /** Folia 本地/局域网源：不归本模组管，交给 Folia 自己的播放引擎设置。 */
 const OWN_ENGINE_SOURCES = new Set(['local', 'navidrome']);
@@ -1389,29 +1389,68 @@ export default function activate(folium) {
     };
 
     /**
-     * 用 seek 把播放拉起来。
-     * 这是现场验证过唯一有效的路径：点进度条（=seek）能让声音出来，点播放键不能。
-     * 位置只挪 0.05 秒，听不出来，但足以让宿主走一遍它自己的 seek → 恢复播放流程。
+     * 分三级把播放拉起来，每级给 300ms：
+     *   ① 官方 `playback.play()`——状态会跟着改，最理想；
+     *   ② `playback.toggle()`——有的宿主里 play 被吞、toggle 走另一条通路；
+     *   ③ `seek(position + 0.35s)`——现场验证过一定能出声的那条，但它只让声音出来，
+     *      界面可能仍显示暂停（mpv 在播、按钮是 ▶），这也是「声音在放但按钮还是暂停」的来源。
      */
-    const kickstartViaSeek = at => {
-        noteEvent('宿主没响应，用 seek 路径拉起');
+    const kickstartPlayback = at => {
+        const hifi = hifiNs();
+        const stateOf = () => {
+            try {
+                return folium.playback.getState().state;
+            } catch {
+                return 'unknown';
+            }
+        };
+
+        const viaSeek = () => {
+            noteEvent('改用 seek 拉起（界面状态可能不跟随）');
+            try {
+                folium.playback.seek(Math.max(0, Number(at) || 0) + 0.35);
+            } catch (error) {
+                warn('seek 拉起失败', error);
+            }
+            setTimeout(() => {
+                if (state.phase !== 'attached') return;
+                const el = deckEls()[0];
+                if (el && el.paused !== false) {
+                    try {
+                        const result = el.play();
+                        if (result && typeof result.catch === 'function') result.catch(() => {});
+                    } catch {
+                        /* ignore */
+                    }
+                }
+                if (hifi) void ensurePlaying();
+            }, 300);
+        };
+
+        noteEvent('宿主没响应，逐级尝试拉起');
         try {
-            folium.playback.seek(Math.max(0, Number(at) || 0) + 0.05);
+            folium.playback.play();
         } catch (error) {
-            warn('seek 拉起失败', error);
+            warn('playback.play() 抛错', error);
         }
         setTimeout(() => {
-            if (state.phase !== 'attached') return;
-            const el = deckEls()[0];
-            if (el && el.paused !== false) {
-                try {
-                    const result = el.play();
-                    if (result && typeof result.catch === 'function') result.catch(() => {});
-                } catch {
-                    /* ignore */
-                }
+            if (stateOf() === 'playing') {
+                noteEvent('playback.play() 生效');
+                return;
             }
-            void ensurePlaying();
+            noteEvent('play 未生效，试 toggle');
+            try {
+                folium.playback.toggle();
+            } catch (error) {
+                warn('playback.toggle() 抛错', error);
+            }
+            setTimeout(() => {
+                if (stateOf() === 'playing') {
+                    noteEvent('toggle 生效');
+                    return;
+                }
+                viaSeek();
+            }, 300);
         }, 300);
     };
 
@@ -1455,9 +1494,9 @@ export default function activate(folium) {
             if (state.mpv.paused !== true) return; // mpv 已经在走
             if (Date.now() - lastKickAt < 3000) return; // 刚拉过，别和用户抢
             if (!byLabel && !looksLikeTransportButton(button)) return; // 不像播放键，别乱动
-            log('播放键没让播放器动起来，改用 seek 路径拉起');
+            log('播放键没让播放器动起来，逐级拉起');
             lastKickAt = Date.now();
-            kickstartViaSeek(host.position);
+            kickstartPlayback(host.position);
         }, 350);
     };
     if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
@@ -1481,8 +1520,10 @@ export default function activate(folium) {
             } catch {
                 hostPlaying = false;
             }
-            const elementPlaying = deckEls().some(el => el.paused !== true);
-            if (!hostPlaying && !elementPlaying) return; // 真的在暂停，别硬拉
+            // 只在宿主明确说「在播」时才补 play。
+            // 元素可能还挂着 playing（宿主没真正 pause 它），那种情况若也补 play，
+            // 就会把你刚按下的暂停又抢回来 —— 之前"点停止又自己播放"就有它的一半。
+            if (!hostPlaying) return;
             if (state.mpv.paused !== true) return; // mpv 在走，没事
             void hifi.play().catch(() => {});
         }, 2000);

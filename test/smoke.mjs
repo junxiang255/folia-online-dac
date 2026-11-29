@@ -258,6 +258,7 @@ const folium = {
         getState: () => ({ ...playback }),
         getVolume: () => 0.8,
         seek: seconds => calls.push(['playback.seek', seconds]),
+        toggle: () => calls.push(['playback.toggle']),
         play: () => calls.push(['playback.play']),
         pause: () => calls.push(['playback.pause']),
     },
@@ -452,7 +453,7 @@ const fakeTarget = {
 };
 const beforeSeek = calls.filter(c => c[0] === 'playback.seek').length;
 for (const handler of docHandlers.get('click') || []) handler({ target: fakeTarget });
-await wait(800);
+await wait(1250);
 assert.ok(
     calls.filter(c => c[0] === 'playback.seek').length > beforeSeek,
     '播放键无效时应通过 seek 拉起播放（现场验证过的路径）',
