@@ -20,7 +20,7 @@
  *     直通能保证的是：解码后的 PCM 不再经过 Web Audio 的增益、重采样与系统混音器。
  */
 
-const MOD_VERSION = '0.1.20';
+const MOD_VERSION = '0.1.21';
 
 /** Folia 本地/局域网源：不归本模组管，交给 Folia 自己的播放引擎设置。 */
 const OWN_ENGINE_SOURCES = new Set(['local', 'navidrome']);
@@ -1684,6 +1684,7 @@ export default function activate(folium) {
     let signalCard = null;
     let signalTimer = null;
     let signalScanTimer = null;
+    let signalProbeTimer = null;
 
     const signalRows = () => {
         const out = state.mpv.audioOutParams;
@@ -1742,24 +1743,34 @@ export default function activate(folium) {
         }
     };
 
-    /** 定位「Web 版信号链路」弹窗的内容容器：从标题往上找，直到包含那句脚注的祖先。 */
+    /**
+     * 找「信号链路」弹窗的内容容器。
+     * 之前的写法只在 [role="dialog"] 里找，且必须找到含脚注的祖先——两条都不满足就整块放弃，
+     * 于是「这里没有框」。现在：dialogs 找不到就回退 body；脚注找不到就退回标题的上级容器。
+     */
     const findSignalContainer = () => {
         if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return null;
-        // 先只看弹窗容器：宿主的模态一般带 role="dialog"，比全文档扫一遍便宜一个数量级。
         const roots = [];
         const dialogs = document.querySelectorAll('[role="dialog"]');
         if (dialogs && dialogs.length > 0) roots.push(...dialogs);
-        else if (document.body) roots.push(document.body);
+        if (document.body) roots.push(document.body);
+
         for (const root of roots) {
-            const nodes = root.querySelectorAll ? root.querySelectorAll('div, p, span') : [];
+            if (!root || typeof root.querySelectorAll !== 'function') continue;
+            const nodes = root.querySelectorAll('div, p, span, h1, h2, h3, section');
             for (const el of nodes) {
                 if (el.childElementCount !== 0) continue;
-                if (!el.textContent || el.textContent.trim() !== '信号链路') continue;
+                const text = el.textContent ? el.textContent.trim() : '';
+                if (text !== '信号链路') continue;
                 let node = el.parentElement;
-                for (let depth = 0; depth < 10 && node; depth += 1) {
+                let fallback = null;
+                for (let depth = 0; depth < 12 && node; depth += 1) {
+                    if (!fallback && node.childElementCount >= 2) fallback = node;
                     if (node.textContent && node.textContent.includes(SIGNAL_ANCHOR)) return node;
                     node = node.parentElement;
                 }
+                if (fallback && fallback.parentElement) return fallback.parentElement;
+                if (fallback) return fallback;
             }
         }
         return null;
@@ -1816,6 +1827,15 @@ export default function activate(folium) {
         if (typeof document.addEventListener === 'function') {
             document.addEventListener('click', onDocumentClick, true);
         }
+        // 兜底探针：弹窗若是「已存在只是切换显示」而不产生 DOM 增删，MutationObserver 就看不到；
+        // 每 1.5 秒轻量确认一次（只在接管中、且卡片不在文档里时才真的扫）。
+        if (signalProbeTimer === null) {
+            signalProbeTimer = setInterval(() => {
+                if (state.phase !== 'attached' || S().signalOverlay !== true) return;
+                if (signalCard && document.body && document.body.contains(signalCard)) return;
+                ensureSignalCard();
+            }, 1500);
+        }
     };
 
     const stopSignalWatcher = () => {
@@ -1826,6 +1846,10 @@ export default function activate(folium) {
                 /* ignore */
             }
             signalObserver = null;
+        }
+        if (signalProbeTimer !== null) {
+            clearInterval(signalProbeTimer);
+            signalProbeTimer = null;
         }
         if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
             document.removeEventListener('click', onDocumentClick, true);

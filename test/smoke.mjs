@@ -172,7 +172,7 @@ const docHandlers = new Map();
 globalThis.document = {
     body: {
         contains: () => true,
-        querySelectorAll: sel => (sel === 'div, p, span' ? [signalTitle] : []),
+        querySelectorAll: sel => (String(sel).includes('div') ? [signalTitle] : []),
     },
     querySelectorAll(selector) {
         if (selector === 'audio[data-playback-deck]') return deckList.slice();
