@@ -486,13 +486,19 @@ assert.equal(
 playback.state = 'playing';
 playback.duration = 198; // 复原，别影响后面的时钟校正用例
 
-/* 3. mpv 时钟偏了 2 秒 → 把宿主进度拉过去 */
+/* 3. mpv 与宿主差 1 秒 → 让 mpv 跟随宿主（不能反过来拽宿主，否则逐字歌词被打断） */
+playback.position = 39;
 const active = loadCalls().pop();
+const hostSeeksBefore = calls.filter(c => c[0] === 'playback.seek').length;
 handlers.get('hifi.clock')({ trackKey: active[1].trackKey, positionSec: 40, paused: false });
+assert.ok(
+    calls.some(c => c[0] === 'hifi.seek' && Math.abs(c[1] - 39) < 0.01),
+    '应让 mpv 跟随宿主位置',
+);
 assert.equal(
-    calls.some(c => c[0] === 'playback.seek' && Math.abs(c[1] - 40) < 0.01),
-    true,
-    '应校正宿主时钟',
+    calls.filter(c => c[0] === 'playback.seek').length,
+    hostSeeksBefore,
+    '不应再拽宿主（每次 seek 都会打断逐字歌词动画）',
 );
 
 /* 4. 快速切歌：第一笔载入还挂着就被第二笔顶掉 → 迟到的失败必须被丢弃 */

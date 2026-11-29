@@ -20,7 +20,7 @@
  *     直通能保证的是：解码后的 PCM 不再经过 Web Audio 的增益、重采样与系统混音器。
  */
 
-const MOD_VERSION = '0.1.26';
+const MOD_VERSION = '0.1.27';
 
 /** Folia 本地/局域网源：不归本模组管，交给 Folia 自己的播放引擎设置。 */
 const OWN_ENGINE_SOURCES = new Set(['local', 'navidrome']);
@@ -1090,6 +1090,28 @@ export default function activate(folium) {
             }
         }
 
+        // 起播对齐：网络首包有延迟，mpv 往往比宿主晚几百毫秒到 1 秒才开声。
+        // 这段误差存在时，逐字歌词会整段压平（Folia 的逐字高亮按连续时钟推进）。
+        // 开声后补一次 seek 到宿主当前位置，把这段起播误差当场吃掉，别等它慢慢漂回来。
+        setTimeout(() => {
+            if (attempt !== liveAttempt || state.phase !== 'attached') return;
+            let host = {};
+            try {
+                host = folium.playback.getState() || {};
+            } catch {
+                host = {};
+            }
+            if (host.state !== 'playing') return;
+            const at = Math.max(0, Number(host.position) || 0);
+            try {
+                const result = hifi.seek(at);
+                if (result && typeof result.catch === 'function') result.catch(() => {});
+                noteEvent(`起播对齐：mpv seek 到 ${at.toFixed(1)}s`);
+            } catch (error) {
+                warn('起播对齐 seek 失败', error);
+            }
+        }, 800);
+
         // attach 时宿主可能正处在「切歌的一瞬」（state 还是 paused），于是我们按暂停载入；
         // 之后宿主自己转为 playing 却不会再发事件，mpv 就一直停着 —— 这就是「切歌后无声、手动点一下才响」。
         // 这里补一次核对：宿主在播而 mpv 暂停，就再 play 一次。
@@ -1174,9 +1196,17 @@ export default function activate(folium) {
     /** 我们发起的 seek 会触发宿主的 seeked 事件，别把它再镜像回 mpv 造成二次跳转。 */
     let suppressMirrorUntil = 0;
 
+    /**
+     * 时钟校正方向：**让 mpv 跟随宿主**，而不是把宿主拽回 mpv。
+     *
+     * 宿主那一侧驱动着界面进度、歌词行与逐字高亮。用 `playback.seek()` 去拽宿主，
+     * 每拽一次逐字动画就被打断一次，看起来就退化成"一段一段跳"（现场：偏差 1004 ms、歌词不逐字）。
+     * 所以：
+     *   · 日常偏差 → `hifi.seek(宿主位置)`，界面与歌词完全平滑，声音追上；
+     *   · 偏差大到离谱（> 5 s，说明不是同一段音频）→ 才反过来把宿主拉回 mpv。
+     */
     const realign = (mpvPos, hostPos) => {
-        // 两边根本不是同一首时（deck 抓错、或宿主已经切歌），把界面拖到 mpv 的位置上
-        // 只会越跑越歪：这里直接不做校正，等时长校验把这次接管换掉。
+        // 两边根本不是同一首时（deck 抓错、或宿主已经切歌），怎么校正都不对：等时长校验换掉这次接管。
         const hostDur = Number(folium.playback.getState().duration);
         const mpvDur = Number(state.mpv.durationSec ?? state.mpvDurationSec);
         if (mpvDur > 5 && hostDur > 5 && Math.abs(mpvDur - hostDur) > 5) {
@@ -1186,20 +1216,37 @@ export default function activate(folium) {
             }
             return;
         }
+        const signed = mpvPos - hostPos;
+        const drift = Math.abs(signed);
         const tol = clamp(Number(S().driftToleranceMs) || 400, 100, 3000) / 1000;
-        const drift = Math.abs(hostPos - mpvPos);
         state.lastDriftMs = Math.round(drift * 1000);
         if (drift <= tol) return;
         if (nowMs() < ignoreSeekUntil) return;
-        if (Date.now() - state.lastRealignAt < 1200) return;
+        if (Date.now() - state.lastRealignAt < 2500) return;
         state.lastRealignAt = Date.now();
-        ignoreSeekUntil = nowMs() + 700;
-        suppressMirrorUntil = nowMs() + 700;
+
+        const hifi = hifiNs();
+        if (!hifi || state.phase !== 'attached') return;
+
+        if (drift > 5) {
+            // 差得太多：这是"另一段内容"，把宿主拉回 mpv 才是对的。
+            ignoreSeekUntil = nowMs() + 1500;
+            suppressMirrorUntil = nowMs() + 1500;
+            try {
+                folium.playback.seek(mpvPos);
+                noteEvent(`偏差 ${state.lastDriftMs}ms 过大，宿主跟随 mpv`);
+            } catch (error) {
+                warn('宿主 seek 失败', error);
+            }
+            return;
+        }
+
         try {
-            folium.playback.seek(mpvPos);
-            log(`时钟校正：Web ${hostPos.toFixed(2)}s → mpv ${mpvPos.toFixed(2)}s（差 ${state.lastDriftMs}ms）`);
+            const result = hifi.seek(Math.max(0, hostPos));
+            if (result && typeof result.catch === 'function') result.catch(() => {});
+            noteEvent(`mpv 跟随宿主（差 ${state.lastDriftMs}ms）`);
         } catch (error) {
-            warn('seek 校正失败', error);
+            warn('mpv seek 校正失败', error);
         }
     };
 
