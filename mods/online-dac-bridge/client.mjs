@@ -20,7 +20,7 @@
  *     直通能保证的是：解码后的 PCM 不再经过 Web Audio 的增益、重采样与系统混音器。
  */
 
-const MOD_VERSION = '0.1.19';
+const MOD_VERSION = '0.1.20';
 
 /** Folia 本地/局域网源：不归本模组管，交给 Folia 自己的播放引擎设置。 */
 const OWN_ENGINE_SOURCES = new Set(['local', 'navidrome']);
@@ -1489,10 +1489,19 @@ export default function activate(folium) {
             if (host.state !== beforeState) return;
             // ② 点之前就在播：用户按的是暂停或停止，绝不能把播放拉回来。
             if (beforeState === 'playing') return;
-            // ③ 宿主与播放器都还停着，才轮到我们判断意图。
-            if (host.state === 'playing' || deckEls().some(el => el.paused !== true)) return;
+            // ③ 宿主与"当前这首"的播放器都还停着，才轮到我们判断意图。
+            //    注意不能看"任意一个 deck 在播"：Folia 双 deck 换曲后，上一首的 deck 常常还挂着 playing，
+            //    那样会把每一次拉起都挡掉（现场就是「第一次好、第二次不行」）。
+            if (host.state === 'playing') return;
+            const hostDur = Number(host.duration) || 0;
+            const currentDeckPlaying = deckEls().some(el => {
+                const dur = Number(el.duration) || 0;
+                if (hostDur > 5 && dur > 5 && Math.abs(dur - hostDur) > 2) return false; // 不是这一首的 deck
+                return el.paused !== true;
+            });
+            if (currentDeckPlaying) return;
             if (state.mpv.paused !== true) return; // mpv 已经在走
-            if (Date.now() - lastKickAt < 3000) return; // 刚拉过，别和用户抢
+            if (Date.now() - lastKickAt < 2000) return; // 刚拉过，别和用户抢
             if (!byLabel && !looksLikeTransportButton(button)) return; // 不像播放键，别乱动
             log('播放键没让播放器动起来，逐级拉起');
             lastKickAt = Date.now();

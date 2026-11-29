@@ -485,6 +485,24 @@ assert.equal(
 );
 playback.state = 'playing';
 
+/* 2j. 上一首的 deck 还挂着 playing（不是当前曲目）→ 不能因此挡住拉起 */
+await wait(2200); // 越过 2 秒冷却
+playback.state = 'paused';
+playback.duration = 212;
+setDecks([
+    { url: 'https://music.163.com/old-999.flac', paused: false, t: 25.2, dur: 99 },
+    { url: 'https://music.163.com/cur-888.flac', paused: true, t: 88.8, dur: 212 },
+]);
+const beforeSeekOldDeck = calls.filter(c => c[0] === 'playback.seek').length;
+for (const handler of docHandlers.get('click') || []) handler({ target: fakeTarget });
+await wait(1250);
+assert.ok(
+    calls.filter(c => c[0] === 'playback.seek').length > beforeSeekOldDeck,
+    '旧 deck 在 playing 不应挡住拉起（现场「第一次好、第二次不行」的原因）',
+);
+playback.state = 'playing';
+playback.duration = 198; // 复原，别影响后面的时钟校正用例
+
 /* 3. mpv 时钟偏了 2 秒 → 把宿主进度拉过去 */
 const active = loadCalls().pop();
 handlers.get('hifi.clock')({ trackKey: active[1].trackKey, positionSec: 40, paused: false });
