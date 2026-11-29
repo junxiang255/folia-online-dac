@@ -20,7 +20,7 @@
  *     直通能保证的是：解码后的 PCM 不再经过 Web Audio 的增益、重采样与系统混音器。
  */
 
-const MOD_VERSION = '0.1.11';
+const MOD_VERSION = '0.1.12';
 
 /** Folia 本地/局域网源：不归本模组管，交给 Folia 自己的播放引擎设置。 */
 const OWN_ENGINE_SOURCES = new Set(['local', 'navidrome']);
@@ -1071,61 +1071,131 @@ export default function activate(folium) {
         void handleSongChanged(song);
     }));
 
+    const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+    /** 读 mpv 当前进度；会话不是这一条曲目时给 null。 */
+    const readSessionPos = async (hifi, trackKey) => {
+        try {
+            const snap = await hifi.getSnapshot();
+            if (!snap || snap.trackKey !== trackKey) return null;
+            return typeof snap.positionSec === 'number' ? snap.positionSec : null;
+        } catch {
+            return null;
+        }
+    };
+
+    /** 收掉当前会话，按给定位置重新拉起 mpv（恢复播放、会话丢失时用）。 */
+    const rebuildSession = async (songKey, url, at) => {
+        liveAttempt = 0;
+        state.trackKey = null;
+        state.phase = 'arming';
+        state.retryCount = 0;
+        await attach(songKey, url, Math.max(0, Number(at) || 0));
+    };
+
     /**
-     * 暂停之后再点播放：不能只发一个 play() 就完事。
-     * 宿主的播放器在暂停期间可能已经把 HiFi 会话收掉（它自己的引擎适配器会 reset），
-     * 此时 mpv 进程已退、current 为空，play() 落到空会话上 —— 表现就是「暂停后怎么点都没声音」。
-     * 所以 play() 之后 900ms 核对一次：会话还在就确保没停在暂停，会话没了就按当前进度重新载入。
+     * 暂停之后再点播放。
+     *
+     * 只发一个 play() 是不够的：宿主在暂停期间可能把会话收掉，mpv 也可能停在「末尾/设备丢失」
+     * 这种 play 命令救不回来的状态。所以判据不看 paused 字段，而是看**位置有没有真的推进**：
+     *
+     *   play() → 500ms 读 pos1 → 700ms 读 pos2
+     *     pos2 - pos1 > 0.1  → 真的在走，收工
+     *     否则               → 重建会话（按宿主当前位置），再核对一次
+     *     仍不动             → 回退 Web 引擎出声，并在面板报 resume-failed
+     *
+     * 最后一档是刻意的：「直通恢复不了」也不能让用户面对一片死寂。
      */
-    const ensurePlaying = async () => {
+    const ensurePlaying = async (depth = 0) => {
         const hifi = hifiNs();
-        if (!hifi || state.phase !== 'attached') return;
+        if (!hifi) return;
+        if (state.phase === 'failed') {
+            // 上一轮已经判失败：把当前曲目重新走一遍接管流程。
+            void handleSongChanged(folium.playback.getState().song);
+            return;
+        }
+        if (state.phase !== 'attached') return;
+        const url = state.url;
+        const songKey = state.songKey;
+        if (!url || !songKey) return;
+
+        const host = folium.playback.getState();
+        if (host.state !== 'playing') return;
+        const at = Math.max(0, Number(host.position) || 0);
+
+        // 长暂停期间已经把设备交还了：直接重建，别在空会话上折腾。
+        if (sessionSuspendedByPause) {
+            sessionSuspendedByPause = false;
+            log('暂停期间会话已交还，按当前位置重建');
+            await rebuildSession(songKey, url, at);
+            return;
+        }
+
         try {
             await hifi.play();
         } catch (error) {
             warn('play 调用失败', error);
         }
+
         const trackKey = state.trackKey;
-        setTimeout(async () => {
-            if (state.phase !== 'attached' || !trackKey) return;
-            try {
-                const host = folium.playback.getState();
-                if (host.state !== 'playing') return;
-                const snap = await hifi.getSnapshot();
-                const alive =
-                    snap &&
-                    snap.processRunning === true &&
-                    snap.trackKey === trackKey &&
-                    snap.status !== 'idle' &&
-                    snap.status !== 'ended';
-                if (alive) {
-                    if (snap.paused === true) await hifi.play();
-                    return;
-                }
-                warn('暂停期间 HiFi 会话已经不在了，按当前进度重新载入', {
-                    trackKey,
-                    status: snap ? snap.status : null,
-                    running: snap ? snap.processRunning : null,
-                });
-                const at = Math.max(0, Number(host.position) || 0);
-                liveAttempt = 0;
-                state.trackKey = null;
-                state.phase = 'arming';
-                state.retryCount = 0;
-                if (state.url && state.songKey) await attach(state.songKey, state.url, at);
-            } catch (error) {
-                warn('恢复播放自愈失败', error);
-            }
-        }, 900);
+        const startedAttempt = liveAttempt;
+        const p1 = await readSessionPos(hifi, trackKey);
+        await sleep(700);
+        const p2 = await readSessionPos(hifi, trackKey);
+        // 期间又有更新的一次接管（切歌/重建）：这次判定作废，别去动它的会话。
+        if (liveAttempt !== startedAttempt) return;
+        if (p1 !== null && p2 !== null && p2 - p1 > 0.1) return; // 位置在推进，确实响了
+
+        warn('恢复播放后位置没有推进，重建会话', { p1, p2, depth });
+        if (depth < 1) {
+            await rebuildSession(songKey, url, at);
+            await sleep(1200);
+            if (state.phase === 'attached') await ensurePlaying(depth + 1);
+            return;
+        }
+
+        // 两次都救不回来：把 Web 引擎放回来，至少还有声音。
+        setFailed('resume-failed', '直通恢复失败，已回退到 Web 引擎出声', `pos ${p1} → ${p2}`);
+        restoreWebEngine();
     };
+
+    /** 暂停超过这么久就把设备交还：挂着一个抢独占的 mpv 对别的程序不友好，恢复时重建也更干净。 */
+    const PAUSE_RELEASE_MS = 20000;
+    let pauseTimer = null;
+    let sessionSuspendedByPause = false;
 
     on(folium.events.on('playback.stateChanged', ({ state: playState }) => {
         const hifi = hifiNs();
-        if (!hifi || state.phase !== 'attached') return;
+        if (!hifi) return;
+        if (playState === 'playing') {
+            if (pauseTimer !== null) {
+                clearTimeout(pauseTimer);
+                pauseTimer = null;
+            }
+            void ensurePlaying();
+            return;
+        }
+        if (state.phase !== 'attached') return;
         try {
-            if (playState === 'playing') void ensurePlaying();
-            else if (playState === 'paused') void hifi.pause();
-            else if (playState === 'stopped') void detach('宿主停止');
+            if (playState === 'paused') {
+                void hifi.pause();
+                if (pauseTimer !== null) clearTimeout(pauseTimer);
+                pauseTimer = setTimeout(async () => {
+                    pauseTimer = null;
+                    if (state.phase !== 'attached') return;
+                    const host = folium.playback.getState();
+                    if (host.state !== 'paused') return;
+                    sessionSuspendedByPause = true;
+                    log('暂停超过 20 秒，收掉 HiFi 会话把设备交还');
+                    try {
+                        await hifi.stop();
+                    } catch {
+                        /* ignore */
+                    }
+                }, PAUSE_RELEASE_MS);
+            } else if (playState === 'stopped') {
+                void detach('宿主停止');
+            }
         } catch (error) {
             warn('镜像播放状态失败', error);
         }

@@ -66,6 +66,7 @@ const setDecks = list => {
 
 let lastTrackKey = null;
 let snapshotOverride = null;
+let defaultPos = 5;
 
 const hifi = {
     async load(request) {
@@ -97,6 +98,7 @@ const hifi = {
             processRunning: true,
             status: 'playing',
             paused: false,
+            positionSec: (defaultPos += 0.5),
             audioDevice: 'auto',
             exclusive: false,
             durationSec: snapshotDuration,
@@ -381,20 +383,22 @@ assert.equal(calls.some(c => c[0] === 'hifi.pause'), true, '暂停应镜像到 m
 
 playback.state = 'playing';
 const beforeResume = loadCalls().length;
+let fakePos = 10;
 snapshotOverride = () => ({
     volume: 88,
     trackKey: lastTrackKey,
     processRunning: true,
-    status: 'paused',
-    paused: true,
+    status: 'playing',
+    paused: false,
+    positionSec: (fakePos += 0.5),
     audioDevice: 'auto',
     exclusive: false,
     durationSec: snapshotDuration,
 });
 const playsBefore = calls.filter(c => c[0] === 'hifi.play').length;
 handlers.get('event.playback.stateChanged')({ state: 'playing' });
-await wait(1150);
-assert.equal(loadCalls().length, beforeResume, '会话还在时不该重新载入');
+await wait(1600);
+assert.equal(loadCalls().length, beforeResume, '会话还在且在推进时不该重新载入');
 assert.ok(calls.filter(c => c[0] === 'hifi.play').length > playsBefore, '应补一次 play 让它真的出声');
 
 /* 2f. 暂停期间 HiFi 会话被宿主收掉（mpv 已退）→ 恢复播放时自动重新载入 */
@@ -410,9 +414,10 @@ snapshotOverride = () => ({
 });
 const beforeHeal = loadCalls().length;
 handlers.get('event.playback.stateChanged')({ state: 'playing' });
-await wait(1250);
+await wait(1700);
 assert.ok(loadCalls().length > beforeHeal, '会话没了时应按当前进度自动重新载入（旧版这里就再也不响）');
 snapshotOverride = null;
+await wait(2600); // 等重建后的二次核对跑完，别让它漏进下一个用例
 
 /* 3. mpv 时钟偏了 2 秒 → 把宿主进度拉过去 */
 const active = loadCalls().pop();
@@ -462,7 +467,11 @@ assert.equal(
     2,
     '被 stopped 打断后应自动重试一次',
 );
-assert.equal(errors().length, errorsBeforeRetry, '重试成功后不应留在错误状态');
+assert.equal(
+    errors().length,
+    errorsBeforeRetry,
+    `重试成功后不应留在错误状态，实际多出：${JSON.stringify(errors().slice(-2))}`,
+);
 loadHandler = null;
 
 /* 5. 切到本地歌 → 停 mpv、还设备 */
