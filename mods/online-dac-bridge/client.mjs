@@ -20,7 +20,7 @@
  *     直通能保证的是：解码后的 PCM 不再经过 Web Audio 的增益、重采样与系统混音器。
  */
 
-const MOD_VERSION = '0.1.8';
+const MOD_VERSION = '0.1.9';
 
 /** Folia 本地/局域网源：不归本模组管，交给 Folia 自己的播放引擎设置。 */
 const OWN_ENGINE_SOURCES = new Set(['local', 'navidrome']);
@@ -1447,6 +1447,31 @@ export default function activate(folium) {
         async run() {
             const count = await refreshDevices({ announce: true });
             return count > 0 ? `已读取 ${count} 个输出设备，去设置里选` : '没读到设备：先在 Folia 里正常播一首让 mpv 跑起来一次';
+        },
+    });
+
+    folium.registries.commands.register({
+        id: 'probe-device',
+        label: { 'zh-CN': '在线直通：设备独占自检', en: 'Online DAC: probe device' },
+        description: {
+            'zh-CN': '对「输出设备」选中的那只 DAC 真的开一次独占输出（0.4 秒静音），读回 mpv 实际协商到的格式',
+            en: 'Really open an exclusive stream on the selected DAC (0.4 s of silence) and report the format mpv negotiated',
+        },
+        async run() {
+            const device = String(S().device || '');
+            let result = null;
+            try {
+                result = await folium.rpc.call('device.probe', { device, exclusive: true });
+            } catch (error) {
+                return `自检调用失败：${error && error.message ? error.message : String(error)}`;
+            }
+            if (!result) return '主进程没有响应';
+            if (result.ok) return `独占成功\n${result.line}\n设备：${result.device}`;
+            const raw = result.line || result.code || '未知原因';
+            const hints = !device
+                ? '\n提示：先在下拉里选具体的 DAC，不要用 auto。'
+                : '\n提示：这只设备可能被别的程序独占着，或它本身是虚拟/混音设备（Voicemeeter、虚拟声卡、蓝牙）。';
+            return `独占失败：${raw}${hints}`;
         },
     });
 

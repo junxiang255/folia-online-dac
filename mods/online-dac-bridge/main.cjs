@@ -371,8 +371,89 @@ module.exports = function activate(api) {
         };
     };
 
-    const writeReport = async () => {
-        const report = await envReport();
+    /** 一段静音 PCM：自检时真的开一次输出，但不吵耳朵。 */
+    const silenceWav = (seconds = 0.4, sampleRate = 48000) => {
+        const channels = 2;
+        const bits = 16;
+        const bytesPerSample = bits / 8;
+        const frames = Math.floor(sampleRate * seconds);
+        const dataSize = frames * channels * bytesPerSample;
+        const buffer = Buffer.alloc(44 + dataSize);
+        buffer.write('RIFF', 0);
+        buffer.writeUInt32LE(36 + dataSize, 4);
+        buffer.write('WAVE', 8);
+        buffer.write('fmt ', 12);
+        buffer.writeUInt32LE(16, 16);
+        buffer.writeUInt16LE(1, 20);
+        buffer.writeUInt16LE(channels, 22);
+        buffer.writeUInt32LE(sampleRate, 24);
+        buffer.writeUInt32LE(sampleRate * channels * bytesPerSample, 28);
+        buffer.writeUInt16LE(channels * bytesPerSample, 32);
+        buffer.writeUInt16LE(bits, 34);
+        buffer.write('data', 36);
+        buffer.writeUInt32LE(dataSize, 40);
+        return buffer; // data 区全 0 = 静音
+    };
+
+    /**
+     * 设备自检：用同一份 mpv 对指定设备真的开一次输出（0.4 秒静音），
+     * 再从 mpv 自己的日志里读回它实际协商到的格式。
+     * 独占能拿到设备时会看到 `s16 @ 44100hz (exclusive) -> ok` 这样的行；
+     * 共享则会被拉成设备的混音格式（常见是 float @ 48k/384k），那就是「被重采样」的直接证据。
+     */
+    const probeDevice = async ({ device, exclusive = true } = {}) => {
+        const exe = findMpv();
+        if (!exe) return { ok: false, code: 'MPV_NOT_FOUND' };
+        const workDir = api.storage.paths.cache;
+        try {
+            fs.mkdirSync(workDir, { recursive: true });
+        } catch (error) {
+            return { ok: false, code: 'NO_CACHE_DIR', detail: String(error && error.message) };
+        }
+        const wavPath = path.join(workDir, 'probe-silence.wav');
+        const logPath = path.join(workDir, `probe-${Date.now().toString(36)}.log`);
+        try {
+            if (!fs.existsSync(wavPath)) fs.writeFileSync(wavPath, silenceWav());
+        } catch (error) {
+            return { ok: false, code: 'WRITE_FAILED', detail: String(error && error.message) };
+        }
+        const target = String(device || '').trim() || 'auto';
+        const args = [
+            '--no-config',
+            '--no-video',
+            '--idle=no',
+            '--really-quiet',
+            ...(process.platform === 'win32' ? ['--ao=wasapi'] : []),
+            `--audio-device=${target}`,
+            `--audio-exclusive=${exclusive === false ? 'no' : 'yes'}`,
+            '--length=0.4',
+            `--log-file=${logPath}`,
+            '--msg-level=ao=v',
+            wavPath,
+        ];
+        const result = await runMpv(exe, args, 15000);
+        let text = '';
+        try {
+            text = fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8') : '';
+            if (fs.existsSync(logPath)) fs.unlinkSync(logPath);
+        } catch {
+            text = '';
+        }
+        const match = text.match(/\[ao\/[^\]]+\] Trying (.+?) -> (ok|failed)/);
+        const line = match ? `${match[1]} -> ${match[2]}` : null;
+        const opened = Boolean(match && match[2] === 'ok');
+        if (!line) log('warn', '设备自检没读到 ao 协商行', String(result.stderr || '').slice(-400));
+        return {
+            ok: opened,
+            device: target,
+            exclusive: exclusive !== false,
+            line,
+            exitCode: result.code,
+            detail: opened ? null : String(result.stderr || '').slice(-600) || null,
+        };
+    };
+
+    const writeReport = async () => {        const report = await envReport();
         const target = path.join(api.storage.paths.data, 'diagnosis.json');
         const payload = { at: new Date().toISOString(), ...report };
         try {
@@ -389,6 +470,7 @@ module.exports = function activate(api) {
     api.rpc.handle('env.report', async () => envReport());
     api.rpc.handle('env.devices', async () => (await envReport()).devices);
     api.rpc.handle('env.writeReport', async () => writeReport());
+    api.rpc.handle('device.probe', async request => probeDevice(request || {}));
 
     api.rpc.handle('direct.start', async options => {
         try {

@@ -96,6 +96,22 @@ powershell -ExecutionPolicy Bypass -File .\enable.ps1 -Force -Restart
 3. 硬件侧：DAC 上的采样率灯（44.1k / 48k / 96k…）跟歌曲一致，而不是恒定在系统混音采样率；
 4. 反证：把总开关关掉再放同一首，音色/声场应能听出差别（Web 路径带音量与音效处理）。
 
+### 设备独占自检
+
+命令「**在线直通：设备独占自检**」会对「输出设备」里选中的那只 DAC 真的开一次输出（0.4 秒静音），
+再把 mpv 日志里协商到的格式读回来。水月雨破晓 Pro（Dawn Pro）在 Windows 上的实测：
+
+| 源 | 独占 | 共享 |
+| --- | --- | --- |
+| 16 bit / 44.1 kHz | `s16 @ 44100hz (exclusive) -> ok` | `float @ 384000hz (shared)` |
+| 16 bit / 48 kHz | `s16 @ 48000hz (exclusive) -> ok` | 同上（被重采样） |
+| 16 bit / 96 kHz | `s16 @ 96000hz (exclusive) -> ok` | 同上（被重采样） |
+| 24 bit / 96 kHz | `s32 (32/32 bits) @ 96000hz (exclusive) -> ok` | 同上（被重采样） |
+
+独占下采样率是**原样**进设备的；共享下不管源是多少，全被拉成设备的混音格式（这台机器上是 384 kHz float32）。
+这就是这个模组存在的理由，也是为什么要开「独占输出设备」。
+
+
 ## 信号链路弹窗
 
 Folia 原生的「信号链路」弹窗按内部 `playbackRoute` 判定：在线歌永远显示「Web 引擎」，

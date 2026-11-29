@@ -255,12 +255,12 @@ const { default: activate } = await import('../mods/online-dac-bridge/client.mjs
 
 const dispose = activate(folium);
 assert.equal(typeof dispose, 'function', 'activate 应返回 disposer');
-assert.equal(registered.commands.length, 5, '应注册 5 个命令（含刷新设备）');
+assert.equal(registered.commands.length, 6, '应注册 6 个命令（含刷新设备与设备自检）');
 assert.equal(registered.panelTabs.length, 1, '应注册 1 个状态面板');
 assert.ok(registered.sections.length >= 1, '应注册设置段');
 assert.deepEqual(
     registered.commands.map(c => c.id).sort(),
-    ['devices', 'diagnose', 'refresh-devices', 'release', 'toggle'],
+    ['devices', 'diagnose', 'probe-device', 'refresh-devices', 'release', 'toggle'],
 );
 
 /* 0. 启动后会异步读一次本机设备表，并把「输出设备」重注册成下拉 */
