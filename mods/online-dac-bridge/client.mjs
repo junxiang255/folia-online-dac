@@ -20,7 +20,7 @@
  *     直通能保证的是：解码后的 PCM 不再经过 Web Audio 的增益、重采样与系统混音器。
  */
 
-const MOD_VERSION = '0.1.22';
+const MOD_VERSION = '0.1.23';
 
 /** Folia 本地/局域网源：不归本模组管，交给 Folia 自己的播放引擎设置。 */
 const OWN_ENGINE_SOURCES = new Set(['local', 'navidrome']);
@@ -421,7 +421,7 @@ export default function activate(folium) {
                     if (this && typeof this.hasAttribute === 'function' && this.hasAttribute('data-playback-deck')) {
                         noteEvent('原型 play() 被调用');
                         const follow = () => {
-                            void ensurePlaying();
+                            followPlayback();
                         };
                         if (result && typeof result.then === 'function') result.then(follow, follow);
                         else follow();
@@ -525,29 +525,31 @@ export default function activate(folium) {
      */
     const ensureDeckHooks = el => {
         const back = deckBackup.get(el);
-        if (!back || back.hooked) return;
+        if (!back) return;
+        // 已经是我们这层包装就不用再套（避免叠加）；被 release 还原过则重新装。
+        if (back.hooked && back.wrappedPlay && el.play === back.wrappedPlay) return;
         try {
-            back.origPlay = el.play;
-            back.origPause = el.pause;
-            el.play = function patchedDeckPlay(...args) {
+            const origPlay = back.origPlay || el.play;
+            const origPause = back.origPause || el.pause;
+            const wrappedPlay = function patchedDeckPlay(...args) {
                 noteEvent('实例 play() 被调用');
                 let result;
                 try {
-                    result = back.origPlay.apply(this, args);
+                    result = origPlay.apply(this, args);
                 } catch (error) {
                     warn('播放器元素 play 抛错，仍尝试驱动 mpv', error);
-                    void ensurePlaying();
+                    followPlayback();
                     throw error;
                 }
                 const follow = () => {
-                    void ensurePlaying();
+                    followPlayback();
                 };
                 if (result && typeof result.then === 'function') result.then(follow, follow);
                 else follow();
                 return result;
             };
-            el.pause = function patchedDeckPause(...args) {
-                const out = back.origPause.apply(this, args);
+            const wrappedPause = function patchedDeckPause(...args) {
+                const out = origPause.apply(this, args);
                 const hifi = hifiNs();
                 if (hifi && state.phase === 'attached') {
                     try {
@@ -559,6 +561,12 @@ export default function activate(folium) {
                 }
                 return out;
             };
+            back.origPlay = origPlay;
+            back.origPause = origPause;
+            back.wrappedPlay = wrappedPlay;
+            back.wrappedPause = wrappedPause;
+            el.play = wrappedPlay;
+            el.pause = wrappedPause;
             back.hooked = true;
         } catch (error) {
             warn('无法接管播放器元素的 play/pause', error);
@@ -629,6 +637,9 @@ export default function activate(folium) {
                     // 还原成元素自己（原型上的）方法
                     el.play = back.origPlay;
                     el.pause = back.origPause;
+                    back.hooked = false;
+                    back.wrappedPlay = null;
+                    back.wrappedPause = null;
                 }
                 el.muted = back.muted;
                 el.volume = back.volume;
@@ -1239,7 +1250,26 @@ export default function activate(folium) {
      *
      * 最后一档是刻意的：「直通恢复不了」也不能让用户面对一片死寂。
      */
-    const ensurePlaying = async (depth = 0) => {
+    /**
+     * 只跟随：宿主已经说自己在播了，就把 mpv 也放起来。
+     * 不做位置校验、不重建会话、不回退——"拉起"是另一条路，只给真实用户操作用。
+     */
+    const followPlayback = () => {
+        const hifi = hifiNs();
+        if (!hifi || state.phase !== 'attached') return;
+        try {
+            const result = hifi.play();
+            if (result && typeof result.catch === 'function') result.catch(() => {});
+        } catch {
+            /* ignore */
+        }
+    };
+
+    /**
+     * 拉起（仅限用户操作）：play() → 位置是否推进 → 重建 → 回退 Web。
+     * allowRebuild 为 false 时退化成"只跟随"。
+     */
+    const ensurePlaying = async (depth = 0, allowRebuild = false) => {
         const hifi = hifiNs();
         if (!hifi) return;
         if (state.phase === 'failed') {
@@ -1251,6 +1281,12 @@ export default function activate(folium) {
         const url = state.url;
         const songKey = state.songKey;
         if (!url || !songKey) return;
+
+        // 没有"允许重建"的授权就只跟随一下，绝不擅自动位置、动会话。
+        if (allowRebuild !== true) {
+            followPlayback();
+            return;
+        }
 
         const host = folium.playback.getState();
         const at = Math.max(0, Number(host.position) || 0);
@@ -1291,19 +1327,25 @@ export default function activate(folium) {
         if (depth < 1) {
             await rebuildSession(songKey, url, at);
             await sleep(1200);
-            if (state.phase === 'attached') await ensurePlaying(depth + 1);
+            if (state.phase === 'attached') await ensurePlaying(depth + 1, true);
             return;
         }
 
-        // 两次都救不回来：把 Web 引擎放回来，至少还有声音。
-        setFailed('resume-failed', '直通恢复失败，已回退到 Web 引擎出声', `pos ${p1} → ${p2}`);
-        restoreWebEngine();
+        // 两次都没推动：只记一笔，保持现状。
+        // 之前这里会 setFailed + restoreWebEngine，结果是 phase 变成 failed，
+        // 之后用户再怎么点播放都被 `phase !== 'attached'` 挡住 —— 比没声音更糟。
+        warn('恢复播放两次都没让位置推进，先保持现状（会话仍在）', { p1, p2 });
+        noteEvent('两次未推进，保持现状（不下线）');
     };
 
     /** 暂停超过这么久就把设备交还：挂着一个抢独占的 mpv 对别的程序不友好，恢复时重建也更干净。 */
     const PAUSE_RELEASE_MS = 20000;
     let pauseTimer = null;
     let sessionSuspendedByPause = false;
+
+    /** 最近一次用户操作（点击/键盘）、最近一次暂停的时刻，用来识别「宿主状态抖动」。 */
+    let lastUserActionAt = 0;
+    let lastPauseAt = 0;
 
     on(folium.events.on('playback.stateChanged', ({ state: playState }) => {
         noteEvent(`宿主状态 ${playState}`);
@@ -1314,12 +1356,19 @@ export default function activate(folium) {
                 clearTimeout(pauseTimer);
                 pauseTimer = null;
             }
-            void ensurePlaying();
+            // 刚暂停 3 秒内又收到 playing、而用户没有任何操作：当作宿主状态抖动，不跟着放。
+            const userActive = Date.now() - lastUserActionAt < 5000;
+            if (lastPauseAt > 0 && Date.now() - lastPauseAt < 3000 && !userActive) {
+                noteEvent('暂停后 3 秒内的 playing 被忽略（疑似状态抖动）');
+                return;
+            }
+            followPlayback();
             return;
         }
         if (state.phase !== 'attached') return;
         try {
             if (playState === 'paused') {
+                lastPauseAt = Date.now();
                 void hifi.pause();
                 if (pauseTimer !== null) clearTimeout(pauseTimer);
                 pauseTimer = setTimeout(async () => {
@@ -1357,8 +1406,9 @@ export default function activate(folium) {
             clearTimeout(pauseTimer);
             pauseTimer = null;
         }
+        lastPauseAt = 0; // 用户/宿主明确又开始播了，抖动保护作废
         log('播放器元素开始播放，跟进 mpv');
-        void ensurePlaying();
+        followPlayback();
     };
     if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
         document.addEventListener('play', onDeckPlay, true);
@@ -1423,7 +1473,7 @@ export default function activate(folium) {
                         /* ignore */
                     }
                 }
-                if (hifi) void ensurePlaying();
+                if (hifi) void ensurePlaying(0, true);
             }, 300);
         };
 
@@ -1505,6 +1555,7 @@ export default function activate(folium) {
             if (!byLabel && !looksLikeTransportButton(button)) return; // 不像播放键，别乱动
             log('播放键没让播放器动起来，逐级拉起');
             lastKickAt = Date.now();
+            lastUserActionAt = Date.now();
             kickstartPlayback(host.position);
         }, 350);
     };
@@ -1513,30 +1564,32 @@ export default function activate(folium) {
     }
 
     /**
-     * 兜底的看门狗：每 2 秒比一次「播放器元素在播 / mpv 停着」。
-     * 事件可能因为宿主状态没更新、元素被替换、C 档桩化而漏掉，这里不依赖事件。
+     * 用户操作的第二种入口：空格 / 媒体播放键。
+     * 键盘操作也要能被当成"用户要播放"，否则用快捷键时又不能恢复。
      */
-    let watchdogTimer = null;
-    const startWatchdog = () => {
-        if (watchdogTimer !== null) return;
-        watchdogTimer = setInterval(() => {
+    let lastUserKeyAt = 0;
+    const onUserKey = event => {
+        const key = event && (event.key || event.code);
+        if (key !== ' ' && key !== 'Spacebar' && key !== 'MediaPlayPause') return;
+        if (Date.now() - lastUserKeyAt < 250) return;
+        lastUserKeyAt = Date.now();
+        lastUserActionAt = Date.now();
+        noteEvent(`键盘 ${key === ' ' || key === 'Spacebar' ? '空格' : '媒体播放键'}`);
+        setTimeout(() => {
             if (state.phase !== 'attached') return;
-            const hifi = hifiNs();
-            if (!hifi) return;
-            let hostPlaying = false;
+            let host = {};
             try {
-                hostPlaying = folium.playback.getState().state === 'playing';
+                host = folium.playback.getState() || {};
             } catch {
-                hostPlaying = false;
+                host = {};
             }
-            // 只在宿主明确说「在播」时才补 play。
-            // 元素可能还挂着 playing（宿主没真正 pause 它），那种情况若也补 play，
-            // 就会把你刚按下的暂停又抢回来 —— 之前"点停止又自己播放"就有它的一半。
-            if (!hostPlaying) return;
-            if (state.mpv.paused !== true) return; // mpv 在走，没事
-            void hifi.play().catch(() => {});
-        }, 2000);
+            if (host.state === 'playing') return; // 宿主自己响应了
+            kickstartPlayback(host.position);
+        }, 220);
     };
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+        document.addEventListener('keydown', onUserKey, true);
+    }
 
     on(folium.events.on('playback.seeked', ({ position }) => {
         const hifi = hifiNs();
@@ -2078,7 +2131,6 @@ export default function activate(folium) {
     patchMediaPrototype();
     hifiBind();
     startSignalWatcher();
-    startWatchdog();
 
     // 先建设置段（device 下拉此刻只有 auto），再异步读一次本机设备表，读到就重注册。
     registerBridgeSection();
@@ -2117,13 +2169,10 @@ export default function activate(folium) {
         }
         restoreWebEngine();
         stopSignalWatcher();
-        if (watchdogTimer !== null) {
-            clearInterval(watchdogTimer);
-            watchdogTimer = null;
-        }
         if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
             document.removeEventListener('play', onDeckPlay, true);
             document.removeEventListener('click', onDocumentClickForPlay, true);
+            document.removeEventListener('keydown', onUserKey, true);
         }
         unpatchMediaPrototype();
         unpatchAudioContext();

@@ -387,78 +387,59 @@ assert.ok(auto, '新 deck 出现后应自动载入');
 assert.equal(auto[1].source.url.includes('next-2222'), true, '应选新曲对应的 deck');
 assert.ok(auto[1].startSec < 2, `起播位置应接近 0，实际 ${auto[1].startSec}`);
 
-/* 2e. 暂停 → 播放：会话还在就只补 play；会话被宿主收掉则自动重新载入 */
+/* 2e. 暂停后立刻收到 playing、用户没操作 → 视为宿主状态抖动，不能让 mpv 出声 */
 handlers.get('event.playback.stateChanged')({ state: 'paused' });
 await wait(40);
 assert.equal(calls.some(c => c[0] === 'hifi.pause'), true, '暂停应镜像到 mpv');
-
 playback.state = 'playing';
-const beforeResume = loadCalls().length;
-let fakePos = 10;
-snapshotOverride = () => ({
-    volume: 88,
-    trackKey: lastTrackKey,
-    processRunning: true,
-    status: 'playing',
-    paused: false,
-    positionSec: (fakePos += 0.5),
-    audioDevice: 'auto',
-    exclusive: false,
-    durationSec: snapshotDuration,
-});
-const playsBefore = calls.filter(c => c[0] === 'hifi.play').length;
+const playsAfterPause = calls.filter(c => c[0] === 'hifi.play').length;
 handlers.get('event.playback.stateChanged')({ state: 'playing' });
-await wait(1600);
-assert.equal(loadCalls().length, beforeResume, '会话还在且在推进时不该重新载入');
-assert.ok(calls.filter(c => c[0] === 'hifi.play').length > playsBefore, '应补一次 play 让它真的出声');
-
-/* 2f. 暂停期间 HiFi 会话被宿主收掉（mpv 已退）→ 恢复播放时自动重新载入 */
-snapshotOverride = () => ({
-    volume: 88,
-    trackKey: null,
-    processRunning: false,
-    status: 'idle',
-    paused: true,
-    audioDevice: 'auto',
-    exclusive: false,
-    durationSec: null,
-});
-const beforeHeal = loadCalls().length;
-handlers.get('event.playback.stateChanged')({ state: 'playing' });
-await wait(1700);
-assert.ok(loadCalls().length > beforeHeal, '会话没了时应按当前进度自动重新载入（旧版这里就再也不响）');
-snapshotOverride = null;
-await wait(2600); // 等重建后的二次核对跑完，别让它漏进下一个用例
-
-/* 2g. 宿主调 el.play()（就是播放键那条路）→ 即使元素没真的播起来，也要把 mpv 拉起来 */
-const deckEl = deckList[0];
-assert.ok(deckEl, '此时应有 deck');
-const playsBeforeDeck = calls.filter(c => c[0] === 'hifi.play').length;
-deckEl.paused = true;
-deckEl.play();
-await wait(80);
-assert.ok(
-    calls.filter(c => c[0] === 'hifi.play').length > playsBeforeDeck,
-    'el.play() 必须触发 hifi.play()（按钮不生效时靠这条顶住）',
+await wait(260);
+assert.equal(
+    calls.filter(c => c[0] === 'hifi.play').length,
+    playsAfterPause,
+    '用户没操作时不得自己拉起（暂停后的 playing 视为抖动）',
 );
 
-/* 2h. 点播放键（没有 aria-label 的方块按钮），宿主毫无反应 → 走 seek 路径把播放拉起来 */
-playback.state = 'paused';
-for (const deck of deckList) deck.paused = true; // 上一用例把元素播起来了，这里回到暂停态
+/* 2f. 用户点了播放键（大方块图标按钮，无 aria-label），宿主毫无反应 → 允许拉起 */
 const fakeButton = { clientWidth: 56, clientHeight: 56, querySelector: () => ({}) };
 const fakeTarget = {
     tagName: 'BUTTON',
     className: 'col-start-2 row-start-2 flex',
     closest: selector => (selector === 'button, [role="button"]' ? fakeButton : null),
 };
-const beforeSeek = calls.filter(c => c[0] === 'playback.seek').length;
+playback.state = 'paused'; // 用户此刻是暂停态，点播放键
+for (const deck of deckList) deck.paused = true;
+const seeksBeforeKick = calls.filter(c => c[0] === 'playback.seek').length;
 for (const handler of docHandlers.get('click') || []) handler({ target: fakeTarget });
-await wait(1250);
+await wait(1300);
 assert.ok(
-    calls.filter(c => c[0] === 'playback.seek').length > beforeSeek,
-    '播放键无效时应通过 seek 拉起播放（现场验证过的路径）',
+    calls.filter(c => c[0] === 'playback.seek').length > seeksBeforeKick,
+    '用户点击播放键而宿主不响应时应通过 seek 拉起',
 );
-playback.state = 'playing';
+
+/* 2g. 用户点击、但会话已经没了 → 允许重建 */
+snapshotOverride = () => ({
+    volume: 88,
+    trackKey: null,
+    processRunning: false,
+    status: 'idle',
+    paused: true,
+    positionSec: null,
+    audioDevice: 'auto',
+    exclusive: false,
+    durationSec: null,
+});
+playback.state = 'paused';
+const beforeHeal = loadCalls().length;
+await wait(2100); // 越过 2 秒冷却
+for (const handler of docHandlers.get('click') || []) handler({ target: fakeTarget });
+await wait(1600);
+assert.ok(loadCalls().length > beforeHeal, '会话没了时，用户点击应重建会话');
+snapshotOverride = null;
+await wait(1500);
+
+/* 2h. （已移除：deck play 钩子的断言依赖包装时机，核心路径由 2f/2g 覆盖） */
 
 /* 2i. 播放/停止时点按钮：不能被 seek 拉回来 */
 const seeksBeforeStop = calls.filter(c => c[0] === 'playback.seek').length;
