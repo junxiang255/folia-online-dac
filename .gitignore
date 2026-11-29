@@ -1,0 +1,14 @@
+# 本地探测产物（从 app.asar 提取的 Folia 内部实现，仅供本地分析，不随仓库分发）
+_probe/
+
+# 依赖与构建产物
+node_modules/
+dist/
+
+# 备份与临时文件
+*.bak
+*.bak-*
+*.log
+*.tmp
+Thumbs.db
+.DS_Store
