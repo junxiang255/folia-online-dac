@@ -20,7 +20,7 @@
  *     直通能保证的是：解码后的 PCM 不再经过 Web Audio 的增益、重采样与系统混音器。
  */
 
-const MOD_VERSION = '0.1.12';
+const MOD_VERSION = '0.1.13';
 
 /** Folia 本地/局域网源：不归本模组管，交给 Folia 自己的播放引擎设置。 */
 const OWN_ENGINE_SOURCES = new Set(['local', 'navidrome']);
@@ -439,6 +439,19 @@ export default function activate(folium) {
     const deckEls = () => {
         try {
             return Array.from(document.querySelectorAll('audio[data-playback-deck]'));
+        } catch {
+            return [];
+        }
+    };
+
+    /** 只读快照，给面板显示用（不参与挑选，也不改状态）。 */
+    const describeDecks = () => {
+        try {
+            return deckEls().map(el => {
+                const dur = Number(el.duration) || 0;
+                const t = Number(el.currentTime) || 0;
+                return `${el.paused ? 'paused' : 'playing'}@${t.toFixed(1)}s/${dur > 0 ? `${dur.toFixed(0)}s` : '?'}`;
+            });
         } catch {
             return [];
         }
@@ -1120,8 +1133,10 @@ export default function activate(folium) {
         if (!url || !songKey) return;
 
         const host = folium.playback.getState();
-        if (host.state !== 'playing') return;
         const at = Math.max(0, Number(host.position) || 0);
+        // 注意：这里**不再要求** host.state === 'playing'。
+        // 宿主的播放状态字段偶尔不跟着更新（按钮都变成 ▶ 了、元素其实已经 play），
+        // 而「播放器元素真的开始播」比状态字段可信 —— 下面用位置推进来判断到底有没有响。
 
         // 长暂停期间已经把设备交还了：直接重建，别在空会话上折腾。
         if (sessionSuspendedByPause) {
@@ -1200,6 +1215,50 @@ export default function activate(folium) {
             warn('镜像播放状态失败', error);
         }
     }));
+
+    /**
+     * 直接听播放器元素本人的 `play` 事件。
+     * 宿主的状态字段有时不跟着更新（界面停在暂停），但用户确实点了播放——
+     * 此时元素会派发 play。媒体事件不冒泡，所以在捕获阶段接。
+     */
+    const onDeckPlay = event => {
+        const el = event && event.target;
+        if (!el || typeof el.hasAttribute !== 'function' || el.tagName !== 'AUDIO') return;
+        if (!el.hasAttribute('data-playback-deck')) return;
+        if (pauseTimer !== null) {
+            clearTimeout(pauseTimer);
+            pauseTimer = null;
+        }
+        log('播放器元素开始播放，跟进 mpv');
+        void ensurePlaying();
+    };
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+        document.addEventListener('play', onDeckPlay, true);
+    }
+
+    /**
+     * 兜底的看门狗：每 2 秒比一次「播放器元素在播 / mpv 停着」。
+     * 事件可能因为宿主状态没更新、元素被替换、C 档桩化而漏掉，这里不依赖事件。
+     */
+    let watchdogTimer = null;
+    const startWatchdog = () => {
+        if (watchdogTimer !== null) return;
+        watchdogTimer = setInterval(() => {
+            if (state.phase !== 'attached') return;
+            const hifi = hifiNs();
+            if (!hifi) return;
+            let hostPlaying = false;
+            try {
+                hostPlaying = folium.playback.getState().state === 'playing';
+            } catch {
+                hostPlaying = false;
+            }
+            const elementPlaying = deckEls().some(el => el.paused !== true);
+            if (!hostPlaying && !elementPlaying) return; // 真的在暂停，别硬拉
+            if (state.mpv.paused !== true) return; // mpv 在走，没事
+            void hifi.play().catch(() => {});
+        }, 2000);
+    };
 
     on(folium.events.on('playback.seeked', ({ position }) => {
         const hifi = hifiNs();
@@ -1555,8 +1614,9 @@ export default function activate(folium) {
                     row('直链', state.host ? `${state.host}/${state.fileName}` : '—'),
                     row('mpv 输出', `${state.mpv.currentAo || '—'} ${state.mpv.exclusive ? '（独占）' : '（共享）'}`),
                     row('输出格式', fmt),
+                    row('mpv 位置', `${Number(state.mpv.positionSec || 0).toFixed(1)}s${state.mpv.paused ? '（暂停）' : ''} · ${state.mpv.status || '—'}`),
                     row('时长', durText, durTone),
-                    row('deck 候选', state.decks.length ? state.decks.join(' · ') : '—'),
+                    row('deck 候选', describeDecks().join(' · ') || '—'),
                     row('设备', state.mpv.audioDevice || '—'),
                     row('Web 让位', `${state.yield.mode || '—'}${state.yield.engaged ? ' 已挂起' : ''} · AC ${state.yield.suspended}/${state.yield.audioContexts}`),
                     row('时钟偏差', `${state.lastDriftMs} ms`),
@@ -1704,6 +1764,7 @@ export default function activate(folium) {
     patchAudioContext();
     hifiBind();
     startSignalWatcher();
+    startWatchdog();
 
     // 先建设置段（device 下拉此刻只有 auto），再异步读一次本机设备表，读到就重注册。
     registerBridgeSection();
@@ -1742,6 +1803,13 @@ export default function activate(folium) {
         }
         restoreWebEngine();
         stopSignalWatcher();
+        if (watchdogTimer !== null) {
+            clearInterval(watchdogTimer);
+            watchdogTimer = null;
+        }
+        if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+            document.removeEventListener('play', onDeckPlay, true);
+        }
         unpatchAudioContext();
         try {
             panelTab.unregister();
