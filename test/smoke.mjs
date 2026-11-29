@@ -401,24 +401,24 @@ assert.equal(
     '用户没操作时不得自己拉起（暂停后的 playing 视为抖动）',
 );
 
-/* 2f. 用户点了播放键（大方块图标按钮，无 aria-label），宿主毫无反应 → 允许拉起 */
+/* 2f. 键盘空格（明确的用户操作）而宿主不响应 → 允许拉起 */
 const fakeButton = { clientWidth: 56, clientHeight: 56, querySelector: () => ({}) };
 const fakeTarget = {
     tagName: 'BUTTON',
     className: 'col-start-2 row-start-2 flex',
     closest: selector => (selector === 'button, [role="button"]' ? fakeButton : null),
 };
-playback.state = 'paused'; // 用户此刻是暂停态，点播放键
+playback.state = 'paused';
 for (const deck of deckList) deck.paused = true;
 const seeksBeforeKick = calls.filter(c => c[0] === 'playback.seek').length;
-for (const handler of docHandlers.get('click') || []) handler({ target: fakeTarget });
+for (const handler of docHandlers.get('keydown') || []) handler({ key: ' ' });
 await wait(1300);
 assert.ok(
     calls.filter(c => c[0] === 'playback.seek').length > seeksBeforeKick,
-    '用户点击播放键而宿主不响应时应通过 seek 拉起',
+    '键盘空格而宿主不响应时应通过 seek 拉起',
 );
 
-/* 2g. 用户点击、但会话已经没了 → 允许重建 */
+/* 2g. 键盘拉起、但会话已经没了 → 允许重建 */
 snapshotOverride = () => ({
     volume: 88,
     trackKey: null,
@@ -433,53 +433,26 @@ snapshotOverride = () => ({
 playback.state = 'paused';
 const beforeHeal = loadCalls().length;
 await wait(2100); // 越过 2 秒冷却
-for (const handler of docHandlers.get('click') || []) handler({ target: fakeTarget });
+for (const handler of docHandlers.get('keydown') || []) handler({ key: ' ' });
 await wait(1600);
-assert.ok(loadCalls().length > beforeHeal, '会话没了时，用户点击应重建会话');
+assert.ok(loadCalls().length > beforeHeal, '会话没了时，键盘拉起应重建会话');
 snapshotOverride = null;
 await wait(1500);
 
-/* 2h. （已移除：deck play 钩子的断言依赖包装时机，核心路径由 2f/2g 覆盖） */
-
-/* 2i. 播放/停止时点按钮：不能被 seek 拉回来 */
-const seeksBeforeStop = calls.filter(c => c[0] === 'playback.seek').length;
-
-// a) 本来就在播、点完宿主状态没变（假点击）→ 不插手
-playback.state = 'playing';
-for (const handler of docHandlers.get('click') || []) handler({ target: fakeTarget });
-await wait(520);
-assert.equal(
-    calls.filter(c => c[0] === 'playback.seek').length,
-    seeksBeforeStop,
-    '播放中点击按钮不应触发 seek 拉起',
-);
-
-// b) 播放中点了停止：点击前 playing，点击后变 paused → 宿主自己处理了，绝不能拉回来
-for (const handler of docHandlers.get('click') || []) handler({ target: fakeTarget });
+/* 2h. 鼠标点击：任何情况下都不再自己拉起（「点一下鼠标就播放」的回归） */
+const seeksBeforeClicks = calls.filter(c => c[0] === 'playback.seek').length;
 playback.state = 'paused';
 for (const deck of deckList) deck.paused = true;
-await wait(520);
+for (const handler of docHandlers.get('click') || []) {
+    handler({ target: fakeTarget });
+    handler({ target: fakeTarget });
+    handler({ target: fakeTarget });
+}
+await wait(1400);
 assert.equal(
     calls.filter(c => c[0] === 'playback.seek').length,
-    seeksBeforeStop,
-    '从播放切到暂停/停止后不应被 seek 拉回来（这正是「点停止又自己播放」的原因）',
-);
-playback.state = 'playing';
-
-/* 2j. 上一首的 deck 还挂着 playing（不是当前曲目）→ 不能因此挡住拉起 */
-await wait(2200); // 越过 2 秒冷却
-playback.state = 'paused';
-playback.duration = 212;
-setDecks([
-    { url: 'https://music.163.com/old-999.flac', paused: false, t: 25.2, dur: 99 },
-    { url: 'https://music.163.com/cur-888.flac', paused: true, t: 88.8, dur: 212 },
-]);
-const beforeSeekOldDeck = calls.filter(c => c[0] === 'playback.seek').length;
-for (const handler of docHandlers.get('click') || []) handler({ target: fakeTarget });
-await wait(1250);
-assert.ok(
-    calls.filter(c => c[0] === 'playback.seek').length > beforeSeekOldDeck,
-    '旧 deck 在 playing 不应挡住拉起（现场「第一次好、第二次不行」的原因）',
+    seeksBeforeClicks,
+    '鼠标点击不应触发 seek 拉起（只记录，不动作）',
 );
 playback.state = 'playing';
 playback.duration = 198; // 复原，别影响后面的时钟校正用例

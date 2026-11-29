@@ -20,7 +20,7 @@
  *     直通能保证的是：解码后的 PCM 不再经过 Web Audio 的增益、重采样与系统混音器。
  */
 
-const MOD_VERSION = '0.1.23';
+const MOD_VERSION = '0.1.24';
 
 /** Folia 本地/局域网源：不归本模组管，交给 Folia 自己的播放引擎设置。 */
 const OWN_ENGINE_SOURCES = new Set(['local', 'navidrome']);
@@ -1415,35 +1415,12 @@ export default function activate(folium) {
     }
 
     /**
-     * 播放意图的两条判据：
-     *   ① 有 aria-label 且写着「播放」——最准；
-     *   ② 没有 label 也没关系：点完之后宿主与播放器都毫无反应，而且点中的是个大方块按钮（内含图标），
-     *      那就当作「按了播放键」。
-     * 之所以要 ②，是因为现场的时间线显示：点播放键 6 次，宿主既没改状态、也没调用任何 play()，
-     * 那一下被它自己的 handler 吞掉了（多半是当前 route 下的引擎适配器为空）。
-     */
-    const PLAY_LABEL = /播放|play/i;
-    const PAUSE_LABEL = /暂停|pause/i;
-
-    const looksLikeTransportButton = button => {
-        try {
-            if (!button) return false;
-            const w = Number(button.clientWidth) || 0;
-            const h = Number(button.clientHeight) || 0;
-            if (w < 28 || h < 28) return false;
-            if (w > 140 || h > 140) return false; // 太大就不是单个播放键了
-            return Boolean(button.querySelector && button.querySelector('svg'));
-        } catch {
-            return false;
-        }
-    };
-
-    /**
      * 分三级把播放拉起来，每级给 300ms：
      *   ① 官方 `playback.play()`——状态会跟着改，最理想；
      *   ② `playback.toggle()`——有的宿主里 play 被吞、toggle 走另一条通路；
-     *   ③ `seek(position + 0.35s)`——现场验证过一定能出声的那条，但它只让声音出来，
-     *      界面可能仍显示暂停（mpv 在播、按钮是 ▶），这也是「声音在放但按钮还是暂停」的来源。
+     *   ③ `seek(position + 0.35s)`——一定能出声的那条，但它只让声音出来，
+     *      界面可能仍显示暂停（mpv 在播、按钮是 ▶）。
+     * 只有键盘（空格/媒体键）会走到这里；鼠标点击已经不再自动拉起。
      */
     const kickstartPlayback = at => {
         const hifi = hifiNs();
@@ -1504,60 +1481,25 @@ export default function activate(folium) {
         }, 300);
     };
 
-    /** 拉起过一次之后给用户 3 秒反应时间：连着点停止/暂停不该被反复拉回来。 */
+    /** 拉起过一次之后的冷却（键盘路径用）。 */
     let lastKickAt = 0;
 
+    /**
+     * 鼠标点击：只记录，不再据此拉起。
+     *
+     * 曾经为了救「点播放键没反应」在这里补 seek，结果变成「点任意位置都开始播放」——
+     * 因为判据是「点完宿主和播放器都没动 + 点中的是个图标按钮」，而页面上这种按钮太多了。
+     * 现在宿主自己会响应点击（时间线里能看到 `实例 play() 被调用` → `宿主状态 playing`），
+     * 我们只需跟随；真正的「拉起」只留给键盘。
+     */
     const onDocumentClickForPlay = event => {
         const target = event && event.target;
         if (!target || typeof target.closest !== 'function') return;
         const labelled = target.closest('[aria-label]');
         const label = labelled ? String(labelled.getAttribute('aria-label') || '') : '';
-        const button = target.closest('button, [role="button"]');
         const cls = typeof target.className === 'string' ? target.className.slice(0, 28) : '';
         noteEvent(`点击 <${target.tagName || '?'}> label=${label || '无'}${cls ? ` class=${cls}` : ''}`);
-
-        // 记住点击「之前」的宿主状态：点下去之后状态变了就说明宿主响应了，我们不能插手。
-        let beforeState = 'unknown';
-        try {
-            beforeState = folium.playback.getState().state;
-        } catch {
-            beforeState = 'unknown';
-        }
-
-        const byLabel = Boolean(label) && PLAY_LABEL.test(label) && !PAUSE_LABEL.test(label);
-        setTimeout(() => {
-            if (state.phase !== 'attached') return;
-            const hifi = hifiNs();
-            if (!hifi) return;
-            let host = {};
-            try {
-                host = folium.playback.getState() || {};
-            } catch {
-                host = {};
-            }
-            // ① 状态变了（播放→暂停、暂停→播放、播放→停止……）：宿主处理了这次点击，一律不插手。
-            if (host.state !== beforeState) return;
-            // ② 点之前就在播：用户按的是暂停或停止，绝不能把播放拉回来。
-            if (beforeState === 'playing') return;
-            // ③ 宿主与"当前这首"的播放器都还停着，才轮到我们判断意图。
-            //    注意不能看"任意一个 deck 在播"：Folia 双 deck 换曲后，上一首的 deck 常常还挂着 playing，
-            //    那样会把每一次拉起都挡掉（现场就是「第一次好、第二次不行」）。
-            if (host.state === 'playing') return;
-            const hostDur = Number(host.duration) || 0;
-            const currentDeckPlaying = deckEls().some(el => {
-                const dur = Number(el.duration) || 0;
-                if (hostDur > 5 && dur > 5 && Math.abs(dur - hostDur) > 2) return false; // 不是这一首的 deck
-                return el.paused !== true;
-            });
-            if (currentDeckPlaying) return;
-            if (state.mpv.paused !== true) return; // mpv 已经在走
-            if (Date.now() - lastKickAt < 2000) return; // 刚拉过，别和用户抢
-            if (!byLabel && !looksLikeTransportButton(button)) return; // 不像播放键，别乱动
-            log('播放键没让播放器动起来，逐级拉起');
-            lastKickAt = Date.now();
-            lastUserActionAt = Date.now();
-            kickstartPlayback(host.position);
-        }, 350);
+        lastUserActionAt = Date.now();
     };
     if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
         document.addEventListener('click', onDocumentClickForPlay, true);
