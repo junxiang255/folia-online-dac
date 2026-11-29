@@ -162,7 +162,7 @@ signalContent.textContent = `信号链路 Legend ${signalNote.textContent}`;
 signalTitle.parentElement = signalContent;
 signalNote.parentElement = signalContent;
 
-globalThis.window = { AudioContext: MockAudioContext, electron: { hifi } };
+globalThis.window = { AudioContext: MockAudioContext, electron: { hifi }, innerWidth: 1920, innerHeight: 1080 };
 globalThis.Event = class Event {
     constructor(type) {
         this.type = type;
@@ -415,7 +415,12 @@ assert.equal(
 );
 
 /* 2f. 键盘空格（明确的用户操作）而宿主不响应 → 允许拉起 */
-const fakeButton = { clientWidth: 56, clientHeight: 56, querySelector: () => ({}) };
+const fakeButton = {
+    clientWidth: 56,
+    clientHeight: 56,
+    querySelector: () => ({}),
+    getBoundingClientRect: () => ({ left: 600, top: 900, right: 660, bottom: 960, width: 60, height: 60 }),
+};
 const fakeTarget = {
     tagName: 'BUTTON',
     className: 'col-start-2 row-start-2 flex',
@@ -452,20 +457,31 @@ assert.ok(loadCalls().length > beforeHeal, '会话没了时，键盘拉起应重
 snapshotOverride = null;
 await wait(1500);
 
-/* 2h. 鼠标点击：任何情况下都不再自己拉起（「点一下鼠标就播放」的回归） */
-const seeksBeforeClicks = calls.filter(c => c[0] === 'playback.seek').length;
+/* 2h. 鼠标点播放键（底部左侧方块按钮）+ 宿主无响应 → 允许拉起 */
 playback.state = 'paused';
 for (const deck of deckList) deck.paused = true;
-for (const handler of docHandlers.get('click') || []) {
-    handler({ target: fakeTarget });
-    handler({ target: fakeTarget });
-    handler({ target: fakeTarget });
-}
-await wait(1400);
+const seeksBeforeClickKick = calls.filter(c => c[0] === 'playback.seek').length;
+for (const handler of docHandlers.get('click') || []) handler({ target: fakeTarget });
+await wait(1300);
+assert.ok(
+    calls.filter(c => c[0] === 'playback.seek').length > seeksBeforeClickKick,
+    '点击播放键位置且宿主无响应时应拉起',
+);
+
+/* 2h2. 点不像播放键的地方（面板/空白 div）→ 绝不能拉起 */
+await wait(2100); // 越过 2 秒冷却
+const bigTarget = {
+    tagName: 'DIV',
+    className: 'grid w-full grid-cols-1',
+    closest: () => null,
+};
+const seeksBeforeBig = calls.filter(c => c[0] === 'playback.seek').length;
+for (const handler of docHandlers.get('click') || []) handler({ target: bigTarget });
+await wait(900);
 assert.equal(
     calls.filter(c => c[0] === 'playback.seek').length,
-    seeksBeforeClicks,
-    '鼠标点击不应触发 seek 拉起（只记录，不动作）',
+    seeksBeforeBig,
+    '点击非播放键位置不应拉起（「点一下鼠标就播放」的回归）',
 );
 playback.state = 'playing';
 playback.duration = 198; // 复原，别影响后面的时钟校正用例

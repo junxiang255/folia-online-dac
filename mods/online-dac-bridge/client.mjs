@@ -20,7 +20,7 @@
  *     直通能保证的是：解码后的 PCM 不再经过 Web Audio 的增益、重采样与系统混音器。
  */
 
-const MOD_VERSION = '0.1.25';
+const MOD_VERSION = '0.1.26';
 
 /** Folia 本地/局域网源：不归本模组管，交给 Folia 自己的播放引擎设置。 */
 const OWN_ENGINE_SOURCES = new Set(['local', 'navidrome']);
@@ -1485,21 +1485,77 @@ export default function activate(folium) {
     let lastKickAt = 0;
 
     /**
-     * 鼠标点击：只记录，不再据此拉起。
-     *
-     * 曾经为了救「点播放键没反应」在这里补 seek，结果变成「点任意位置都开始播放」——
-     * 因为判据是「点完宿主和播放器都没动 + 点中的是个图标按钮」，而页面上这种按钮太多了。
-     * 现在宿主自己会响应点击（时间线里能看到 `实例 play() 被调用` → `宿主状态 playing`），
-     * 我们只需跟随；真正的「拉起」只留给键盘。
+     * 这个按钮像不像播放页底部那个播放键？
+     * 用几何位置把关，而不是 class 名：class 随时会被改，位置（底部、偏左、约 40–80px 的方块）稳得多。
+     * 之前没有这层把关，判据只剩「点完没反应 + 是个图标按钮」，于是点收藏、点空白都开始播放。
+     */
+    const isLikelyTransportButton = button => {
+        try {
+            if (!button || typeof button.getBoundingClientRect !== 'function') return false;
+            const rect = button.getBoundingClientRect();
+            if (!rect || !rect.width || !rect.height) return false;
+            if (rect.width < 28 || rect.height < 28) return false;
+            if (rect.width > 160 || rect.height > 160) return false;
+            const vw = (typeof window !== 'undefined' && window.innerWidth) || 0;
+            const vh = (typeof window !== 'undefined' && window.innerHeight) || 0;
+            if (!vw || !vh) return false;
+            const cx = (rect.left + rect.right) / 2 / vw;
+            const cy = (rect.top + rect.bottom) / 2 / vh;
+            return cx >= 0.18 && cx <= 0.52 && cy >= 0.78;
+        } catch {
+            return false;
+        }
+    };
+
+    /**
+     * 鼠标点击：宿主响应了就完全跟随；宿主一点没动、而且点的是底部那个播放键 → 才拉起。
+     * 「点任意位置都播放」正是因为没有最后这道位置把关。
      */
     const onDocumentClickForPlay = event => {
         const target = event && event.target;
         if (!target || typeof target.closest !== 'function') return;
         const labelled = target.closest('[aria-label]');
         const label = labelled ? String(labelled.getAttribute('aria-label') || '') : '';
+        const button = target.closest('button, [role="button"]');
         const cls = typeof target.className === 'string' ? target.className.slice(0, 28) : '';
         noteEvent(`点击 <${target.tagName || '?'}> label=${label || '无'}${cls ? ` class=${cls}` : ''}`);
-        // 点击不改变「用户要播放」的判定：一次点击的意图说不清（可能是暂停、可能是切歌）。
+
+        let beforeState = 'unknown';
+        try {
+            beforeState = folium.playback.getState().state;
+        } catch {
+            beforeState = 'unknown';
+        }
+        const byLabel = /播放|play/i.test(label) && !/暂停|pause/i.test(label);
+
+        setTimeout(() => {
+            if (state.phase !== 'attached') return;
+            const hifi = hifiNs();
+            if (!hifi) return;
+            let host = {};
+            try {
+                host = folium.playback.getState() || {};
+            } catch {
+                host = {};
+            }
+            if (host.state !== beforeState) return; // 宿主处理了这次点击
+            if (beforeState === 'playing') return; // 点之前就在播：这是暂停/停止
+            if (host.state === 'playing') return;
+            const hostDur = Number(host.duration) || 0;
+            const currentDeckPlaying = deckEls().some(el => {
+                const dur = Number(el.duration) || 0;
+                if (hostDur > 5 && dur > 5 && Math.abs(dur - hostDur) > 2) return false;
+                return el.paused !== true;
+            });
+            if (currentDeckPlaying) return;
+            if (state.mpv.paused !== true) return; // mpv 已经在走
+            if (Date.now() - lastKickAt < 2000) return; // 刚拉过，别和用户抢
+            if (!byLabel && !isLikelyTransportButton(button)) return;
+            noteEvent('播放键位置命中且宿主无响应，逐级拉起');
+            lastKickAt = Date.now();
+            lastUserActionAt = Date.now();
+            kickstartPlayback(host.position);
+        }, 350);
     };
     if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
         document.addEventListener('click', onDocumentClickForPlay, true);
