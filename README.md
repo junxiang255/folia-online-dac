@@ -3,7 +3,9 @@
 Folia 播放器模组。让**在线歌曲**也走 HiFi 引擎：把流媒体直链交给 mpv，以 WASAPI 独占直接送到 DAC，
 Web 引擎退居时钟与歌词。
 
-`Folia ≥ 0.8` · Windows / macOS · MIT · v0.1.8
+`Folia ≥ 0.8` · Windows / macOS · MIT · v0.1.22
+
+![在线歌曲DAC独占：Folia 的信号链路弹窗里，插件标出本曲实际走的是 mpv + WASAPI 独占](docs/screenshot-signal-path.png)
 
 > Folia 官方对 HiFi 直通的定位是「本地文件和 Navidrome」；在线歌曲始终走 Web Audio。
 > 这个模组补的就是这一段。
