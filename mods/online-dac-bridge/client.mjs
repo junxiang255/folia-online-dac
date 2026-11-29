@@ -20,7 +20,7 @@
  *     直通能保证的是：解码后的 PCM 不再经过 Web Audio 的增益、重采样与系统混音器。
  */
 
-const MOD_VERSION = '0.1.24';
+const MOD_VERSION = '0.1.25';
 
 /** Folia 本地/局域网源：不归本模组管，交给 Folia 自己的播放引擎设置。 */
 const OWN_ENGINE_SOURCES = new Set(['local', 'navidrome']);
@@ -1499,15 +1499,18 @@ export default function activate(folium) {
         const label = labelled ? String(labelled.getAttribute('aria-label') || '') : '';
         const cls = typeof target.className === 'string' ? target.className.slice(0, 28) : '';
         noteEvent(`点击 <${target.tagName || '?'}> label=${label || '无'}${cls ? ` class=${cls}` : ''}`);
-        lastUserActionAt = Date.now();
+        // 点击不改变「用户要播放」的判定：一次点击的意图说不清（可能是暂停、可能是切歌）。
     };
     if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
         document.addEventListener('click', onDocumentClickForPlay, true);
     }
 
     /**
-     * 用户操作的第二种入口：空格 / 媒体播放键。
-     * 键盘操作也要能被当成"用户要播放"，否则用快捷键时又不能恢复。
+     * 键盘入口：空格 / 媒体播放键。
+     * 这两个键是「播放/暂停」两用，所以必须比较**按键前后**的宿主状态：
+     *   状态变了（playing→paused、paused→playing）→ 宿主自己处理了，绝不插手；
+     *   状态没变且按之前不是 playing → 才认为按键被吞了，去拉起。
+     * 之前只看「按完在不在播」，于是用空格暂停也会被当成"没响应"而拉起 —— 停不下来。
      */
     let lastUserKeyAt = 0;
     const onUserKey = event => {
@@ -1515,8 +1518,15 @@ export default function activate(folium) {
         if (key !== ' ' && key !== 'Spacebar' && key !== 'MediaPlayPause') return;
         if (Date.now() - lastUserKeyAt < 250) return;
         lastUserKeyAt = Date.now();
-        lastUserActionAt = Date.now();
         noteEvent(`键盘 ${key === ' ' || key === 'Spacebar' ? '空格' : '媒体播放键'}`);
+
+        let beforeState = 'unknown';
+        try {
+            beforeState = folium.playback.getState().state;
+        } catch {
+            beforeState = 'unknown';
+        }
+
         setTimeout(() => {
             if (state.phase !== 'attached') return;
             let host = {};
@@ -1525,7 +1535,12 @@ export default function activate(folium) {
             } catch {
                 host = {};
             }
-            if (host.state === 'playing') return; // 宿主自己响应了
+            if (host.state !== beforeState) {
+                noteEvent('键盘：宿主已处理，不插手');
+                return;
+            }
+            if (beforeState === 'playing') return; // 按之前就在播：这是暂停，别拉回来
+            lastUserActionAt = Date.now();
             kickstartPlayback(host.position);
         }, 220);
     };

@@ -401,6 +401,19 @@ assert.equal(
     '用户没操作时不得自己拉起（暂停后的 playing 视为抖动）',
 );
 
+/* 2e2. 空格暂停（playing → paused）：宿主自己处理了，绝不能拉回来 */
+playback.state = 'playing';
+for (const deck of deckList) deck.paused = true;
+const seeksBeforeSpacePause = calls.filter(c => c[0] === 'playback.seek').length;
+for (const handler of docHandlers.get('keydown') || []) handler({ key: ' ' });
+playback.state = 'paused'; // 宿主响应了这次空格
+await wait(900);
+assert.equal(
+    calls.filter(c => c[0] === 'playback.seek').length,
+    seeksBeforeSpacePause,
+    '空格暂停不应被 seek 拉回来（「按一次空格停止又播放」的回归）',
+);
+
 /* 2f. 键盘空格（明确的用户操作）而宿主不响应 → 允许拉起 */
 const fakeButton = { clientWidth: 56, clientHeight: 56, querySelector: () => ({}) };
 const fakeTarget = {
