@@ -20,7 +20,7 @@
  *     直通能保证的是：解码后的 PCM 不再经过 Web Audio 的增益、重采样与系统混音器。
  */
 
-const MOD_VERSION = '0.1.17';
+const MOD_VERSION = '0.1.18';
 
 /** Folia 本地/局域网源：不归本模组管，交给 Folia 自己的播放引擎设置。 */
 const OWN_ENGINE_SOURCES = new Set(['local', 'navidrome']);
@@ -1415,6 +1415,9 @@ export default function activate(folium) {
         }, 300);
     };
 
+    /** 拉起过一次之后给用户 3 秒反应时间：连着点停止/暂停不该被反复拉回来。 */
+    let lastKickAt = 0;
+
     const onDocumentClickForPlay = event => {
         const target = event && event.target;
         if (!target || typeof target.closest !== 'function') return;
@@ -1423,6 +1426,14 @@ export default function activate(folium) {
         const button = target.closest('button, [role="button"]');
         const cls = typeof target.className === 'string' ? target.className.slice(0, 28) : '';
         noteEvent(`点击 <${target.tagName || '?'}> label=${label || '无'}${cls ? ` class=${cls}` : ''}`);
+
+        // 记住点击「之前」的宿主状态：点下去之后状态变了就说明宿主响应了，我们不能插手。
+        let beforeState = 'unknown';
+        try {
+            beforeState = folium.playback.getState().state;
+        } catch {
+            beforeState = 'unknown';
+        }
 
         const byLabel = Boolean(label) && PLAY_LABEL.test(label) && !PAUSE_LABEL.test(label);
         setTimeout(() => {
@@ -1435,10 +1446,17 @@ export default function activate(folium) {
             } catch {
                 host = {};
             }
-            if (host.state === 'playing' || deckEls().some(el => el.paused !== true)) return; // 宿主自己响应了
+            // ① 状态变了（播放→暂停、暂停→播放、播放→停止……）：宿主处理了这次点击，一律不插手。
+            if (host.state !== beforeState) return;
+            // ② 点之前就在播：用户按的是暂停或停止，绝不能把播放拉回来。
+            if (beforeState === 'playing') return;
+            // ③ 宿主与播放器都还停着，才轮到我们判断意图。
+            if (host.state === 'playing' || deckEls().some(el => el.paused !== true)) return;
             if (state.mpv.paused !== true) return; // mpv 已经在走
+            if (Date.now() - lastKickAt < 3000) return; // 刚拉过，别和用户抢
             if (!byLabel && !looksLikeTransportButton(button)) return; // 不像播放键，别乱动
             log('播放键没让播放器动起来，改用 seek 路径拉起');
+            lastKickAt = Date.now();
             kickstartViaSeek(host.position);
         }, 350);
     };

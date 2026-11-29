@@ -459,6 +459,31 @@ assert.ok(
 );
 playback.state = 'playing';
 
+/* 2i. 播放/停止时点按钮：不能被 seek 拉回来 */
+const seeksBeforeStop = calls.filter(c => c[0] === 'playback.seek').length;
+
+// a) 本来就在播、点完宿主状态没变（假点击）→ 不插手
+playback.state = 'playing';
+for (const handler of docHandlers.get('click') || []) handler({ target: fakeTarget });
+await wait(520);
+assert.equal(
+    calls.filter(c => c[0] === 'playback.seek').length,
+    seeksBeforeStop,
+    '播放中点击按钮不应触发 seek 拉起',
+);
+
+// b) 播放中点了停止：点击前 playing，点击后变 paused → 宿主自己处理了，绝不能拉回来
+for (const handler of docHandlers.get('click') || []) handler({ target: fakeTarget });
+playback.state = 'paused';
+for (const deck of deckList) deck.paused = true;
+await wait(520);
+assert.equal(
+    calls.filter(c => c[0] === 'playback.seek').length,
+    seeksBeforeStop,
+    '从播放切到暂停/停止后不应被 seek 拉回来（这正是「点停止又自己播放」的原因）',
+);
+playback.state = 'playing';
+
 /* 3. mpv 时钟偏了 2 秒 → 把宿主进度拉过去 */
 const active = loadCalls().pop();
 handlers.get('hifi.clock')({ trackKey: active[1].trackKey, positionSec: 40, paused: false });
