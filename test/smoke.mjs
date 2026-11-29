@@ -419,6 +419,18 @@ assert.ok(loadCalls().length > beforeHeal, '会话没了时应按当前进度自
 snapshotOverride = null;
 await wait(2600); // 等重建后的二次核对跑完，别让它漏进下一个用例
 
+/* 2g. 宿主调 el.play()（就是播放键那条路）→ 即使元素没真的播起来，也要把 mpv 拉起来 */
+const deckEl = deckList[0];
+assert.ok(deckEl, '此时应有 deck');
+const playsBeforeDeck = calls.filter(c => c[0] === 'hifi.play').length;
+deckEl.paused = true;
+deckEl.play();
+await wait(80);
+assert.ok(
+    calls.filter(c => c[0] === 'hifi.play').length > playsBeforeDeck,
+    'el.play() 必须触发 hifi.play()（按钮不生效时靠这条顶住）',
+);
+
 /* 3. mpv 时钟偏了 2 秒 → 把宿主进度拉过去 */
 const active = loadCalls().pop();
 handlers.get('hifi.clock')({ trackKey: active[1].trackKey, positionSec: 40, paused: false });

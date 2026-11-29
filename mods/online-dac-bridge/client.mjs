@@ -20,7 +20,7 @@
  *     直通能保证的是：解码后的 PCM 不再经过 Web Audio 的增益、重采样与系统混音器。
  */
 
-const MOD_VERSION = '0.1.14';
+const MOD_VERSION = '0.1.15';
 
 /** Folia 本地/局域网源：不归本模组管，交给 Folia 自己的播放引擎设置。 */
 const OWN_ENGINE_SOURCES = new Set(['local', 'navidrome']);
@@ -457,19 +457,76 @@ export default function activate(folium) {
         }
     };
 
-    const deckBackup = new WeakMap(); // el → { muted, volume, patchedPlay, patchedPause }
+    const deckBackup = new WeakMap(); // el → { muted, volume, patchedPlay, patchedPause, hooked, origPlay, origPause }
     let deckGuardTimer = null;
     let virtualDeckTimer = null;
+
+    /**
+     * 给播放器元素的 play/pause 包一层。
+     * 关键点：不管元素自己有没有真的播起来（浏览器可能拒绝、宿主可能没接上），
+     * 只要有人调了 el.play()，就说明「用户要播放」——这时直接把 mpv 拉起来。
+     * 「点进度条能播、点播放键不能」正是差在这层：进度条走 seek 会调 play，按钮那条路没走到，
+     * 所以我们不再依赖事件（事件只在播成功之后才发）。
+     */
+    const ensureDeckHooks = el => {
+        const back = deckBackup.get(el);
+        if (!back || back.hooked) return;
+        try {
+            back.origPlay = el.play;
+            back.origPause = el.pause;
+            el.play = function patchedDeckPlay(...args) {
+                let result;
+                try {
+                    result = back.origPlay.apply(this, args);
+                } catch (error) {
+                    warn('播放器元素 play 抛错，仍尝试驱动 mpv', error);
+                    void ensurePlaying();
+                    throw error;
+                }
+                const follow = () => {
+                    void ensurePlaying();
+                };
+                if (result && typeof result.then === 'function') result.then(follow, follow);
+                else follow();
+                return result;
+            };
+            el.pause = function patchedDeckPause(...args) {
+                const out = back.origPause.apply(this, args);
+                const hifi = hifiNs();
+                if (hifi && state.phase === 'attached') {
+                    try {
+                        const p = hifi.pause();
+                        if (p && typeof p.catch === 'function') p.catch(() => {});
+                    } catch {
+                        /* ignore */
+                    }
+                }
+                return out;
+            };
+            back.hooked = true;
+        } catch (error) {
+            warn('无法接管播放器元素的 play/pause', error);
+        }
+    };
 
     const engageDeckGuard = mode => {
         const els = deckEls();
         for (const el of els) {
             if (!deckBackup.has(el)) {
-                deckBackup.set(el, { muted: el.muted, volume: el.volume, patchedPlay: false, patchedPause: false });
+                deckBackup.set(el, {
+                    muted: el.muted,
+                    volume: el.volume,
+                    patchedPlay: false,
+                    patchedPause: false,
+                    hooked: false,
+                    origPlay: null,
+                    origPause: null,
+                });
             }
             const back = deckBackup.get(el);
             if (mode === 'muted') {
                 el.muted = true; // 时钟继续走，声卡不再有这路输出
+                ensureDeckHooks(el);
             } else if (mode === 'virtual-deck') {
                 // 真停：元素不再解码输出；play/pause 变桩，宿主调它不会把声音拉回来。
                 try {
@@ -489,6 +546,8 @@ export default function activate(folium) {
                 } catch {
                     warn('无法影子化播放器元素', el);
                 }
+            } else {
+                ensureDeckHooks(el);
             }
         }
         state.yield.deckMuted = mode === 'muted';
@@ -510,6 +569,11 @@ export default function activate(folium) {
             try {
                 if (back.patchedPlay) delete el.play;
                 if (back.patchedPause) delete el.pause;
+                if (back.hooked) {
+                    // 还原成元素自己（原型上的）方法
+                    el.play = back.origPlay;
+                    el.pause = back.origPause;
+                }
                 el.muted = back.muted;
                 el.volume = back.volume;
             } catch {
