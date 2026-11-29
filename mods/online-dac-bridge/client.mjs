@@ -20,7 +20,7 @@
  *     直通能保证的是：解码后的 PCM 不再经过 Web Audio 的增益、重采样与系统混音器。
  */
 
-const MOD_VERSION = '0.1.13';
+const MOD_VERSION = '0.1.14';
 
 /** Folia 本地/局域网源：不归本模组管，交给 Folia 自己的播放引擎设置。 */
 const OWN_ENGINE_SOURCES = new Set(['local', 'navidrome']);
@@ -1237,6 +1237,57 @@ export default function activate(folium) {
     }
 
     /**
+     * 播放按钮的旁路。
+     * 你这边的现象是「点播放键没反应，点进度条就有」——进度条走 seek，seek 顺带把播放拉起来了；
+     * 而按钮这条路上宿主没有真的让播放器动（状态也没翻成 playing）。
+     * 所以点了「播放」之后 250ms 复核一次：如果宿主和播放器元素都还停着，就自己驱动。
+     */
+    const PLAY_LABEL = /播放|play/i;
+    const PAUSE_LABEL = /暂停|pause/i;
+    const onDocumentClickForPlay = event => {
+        const target = event && event.target;
+        if (!target || typeof target.closest !== 'function') return;
+        const labelled = target.closest('[aria-label]');
+        if (!labelled) return;
+        const label = String(labelled.getAttribute('aria-label') || '');
+        if (!label || !PLAY_LABEL.test(label) || PAUSE_LABEL.test(label)) return;
+        setTimeout(() => {
+            if (state.phase !== 'attached') return;
+            let hostPlaying = false;
+            try {
+                hostPlaying = folium.playback.getState().state === 'playing';
+            } catch {
+                hostPlaying = false;
+            }
+            if (hostPlaying || deckEls().some(el => el.paused !== true)) return; // 宿主自己响应了
+            log('播放按钮没让播放器动起来，主动驱动一次');
+            try {
+                folium.playback.play();
+            } catch (error) {
+                warn('宿主 play 调用失败', error);
+            }
+            setTimeout(() => {
+                if (state.phase !== 'attached') return;
+                const el = deckEls()[0];
+                if (el && el.paused !== false) {
+                    try {
+                        const result = el.play();
+                        if (result && typeof result.catch === 'function') {
+                            result.catch(error => warn('直接 play 播放器元素失败', error));
+                        }
+                    } catch (error) {
+                        warn('直接 play 播放器元素抛错', error);
+                    }
+                }
+                void ensurePlaying();
+            }, 350);
+        }, 250);
+    };
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+        document.addEventListener('click', onDocumentClickForPlay, true);
+    }
+
+    /**
      * 兜底的看门狗：每 2 秒比一次「播放器元素在播 / mpv 停着」。
      * 事件可能因为宿主状态没更新、元素被替换、C 档桩化而漏掉，这里不依赖事件。
      */
@@ -1809,6 +1860,7 @@ export default function activate(folium) {
         }
         if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
             document.removeEventListener('play', onDeckPlay, true);
+            document.removeEventListener('click', onDocumentClickForPlay, true);
         }
         unpatchAudioContext();
         try {
