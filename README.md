@@ -3,9 +3,21 @@
 Folia 播放器模组。让**在线歌曲**也走 HiFi 引擎：把流媒体直链交给 mpv，以 WASAPI 独占直接送到 DAC，
 Web 引擎退居时钟与歌词。
 
-`Folia ≥ 0.8` · Windows / macOS · MIT · v0.1.22
+`Folia ≥ 0.8` · Windows / macOS · MIT · v0.1.27
 
 ![在线歌曲DAC独占：Folia 的信号链路弹窗里，插件标出本曲实际走的是 mpv + WASAPI 独占](docs/screenshot-signal-path.png)
+
+> **不会进模组市场，仅供本地使用。**
+>
+> 本模组依赖 Folia preload 暴露的 `window.electron.hifi`（Folium 契约之外的通道）、包装
+> `HTMLMediaElement.prototype.play`、并读取宿主播放器元素的 `data-playback-deck` / 「信号链路」弹窗。
+> 这几项在 folium-compound 的审查里都是红线，所以提交被拒（[folium-compound#239](https://github.com/chthollyphile/folium-compound/issues/239)，已关闭）。
+>
+> 不借私有通道，「在线歌走 DAC」这件事做不出来——两条音频输出路径（Web Audio / 宿主自己的 mpv 会话）都在宿主内部，
+> Folium 目前一个都没对外开放。上游接口需求已提交：[folia-major#1378](https://github.com/chthollyphile/folia-major/issues/1378)
+> （`folium.hifi.load({ url })` + 让 `playbackRoute` 可被模组请求为 `hifi`）。
+> 接口落地后，这个模组可以只依赖公开 API 重做一版并重新提交。
+
 
 > Folia 官方对 HiFi 直通的定位是「本地文件和 Navidrome」；在线歌曲始终走 Web Audio。
 > 这个模组补的就是这一段。
